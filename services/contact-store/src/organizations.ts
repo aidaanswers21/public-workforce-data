@@ -16,6 +16,8 @@ export interface EmployerGroup {
   sourcePageUrl: string;
   /** Rows that could be stored if the organization is settled. */
   storableRows: number;
+  /** Some row here is not a second one for an address the file gave before. */
+  namedOutright: boolean;
 }
 
 /**
@@ -50,7 +52,11 @@ export function groupKey(row: PreparedRow): string {
   return `${row.stateCode}|${row.employer.organizationTypeCode}|${row.organizationNameNormalized}`;
 }
 
-export function addToGroups(groups: Map<string, EmployerGroup>, row: PreparedRow): void {
+export function addToGroups(
+  groups: Map<string, EmployerGroup>,
+  row: PreparedRow,
+  isRepeat: boolean,
+): void {
   const key = groupKey(row);
   let group = groups.get(key);
   if (group === undefined) {
@@ -65,9 +71,11 @@ export function addToGroups(groups: Map<string, EmployerGroup>, row: PreparedRow
       cities: new Map(),
       sourcePageUrl: row.sourcePageUrl,
       storableRows: 0,
+      namedOutright: false,
     };
     groups.set(key, group);
   }
+  if (!isRepeat) group.namedOutright = true;
   if (row.kind === 'office' || row.name !== null) group.storableRows += 1;
   if (row.address !== null) increment(group.domains, row.address.domain);
   if (row.city !== null) increment(group.cities, row.city);
@@ -108,9 +116,12 @@ export function planOrganizations(
     }
   }
   // An organization the file also names outright keeps its own rows. Another
-  // employer in the same file sharing its mail domain is a different body.
+  // employer in the same file sharing its mail domain is a different body. A row
+  // that only repeats an address says nothing about that.
   const namedInFile = new Set(
-    [...groups.keys()].flatMap((key) => (byName.get(key) ?? []).map((entry) => entry.id)),
+    [...groups].flatMap(([key, group]) =>
+      group.namedOutright ? (byName.get(key) ?? []).map((entry) => entry.id) : [],
+    ),
   );
 
   const plan: OrganizationPlan = {

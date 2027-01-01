@@ -1823,6 +1823,68 @@ describe('what has to hold when files disagree, arrive late or go wrong', () => 
     expect(await database.count('supplied_files', 'completed_at is not null')).toBe(1);
   });
 
+  it('loads the same people from a file that leaves off empty values at the end of a row', async () => {
+    const file = csv('full.csv', [
+      person('Ada', 'Reed'),
+      person('Ben', 'Stone'),
+      person('Cy', 'Vale', { email: '' }),
+      person('Di', 'West', { source_url: '' }),
+      person('Eve', 'Hart', { name_source: 'derived-from-email(pattern)' }),
+      person('Flo', 'Ives'),
+    ]);
+    const trimmed = join(directory, 'trimmed.csv');
+    writeFileSync(trimmed, readFileSync(file, 'utf8').replace(/,+(?=\r\n)/g, ''));
+    expect(readFileSync(trimmed, 'utf8')).not.toEqual(readFileSync(file, 'utf8'));
+    const { sha256: _full, ...full } = await load(file, { apply: false });
+    const { sha256: _trimmed, ...dry } = await load(trimmed, { apply: false });
+    expect(dry).toEqual(full);
+    const loaded = await load(trimmed);
+    expect(loaded.people.created).toBe(3);
+    expect(loaded.skippedWithoutEmail).toBe(1);
+    expect(await emails()).toEqual([at('ada.reed'), at('ben.stone'), at('flo.ives')]);
+  });
+
+  it('never stores a worked out name as published when the row is cut before its last value', async () => {
+    const file = csv('a.csv', [
+      person('Ada', 'Reed', { name_source: 'derived-from-email(pattern)' }),
+      person('Ben', 'Stone'),
+    ]);
+    writeFileSync(file, readFileSync(file, 'utf8').replace(',derived', '\r,derived'));
+    expect((await load(file)).rejects).toEqual([
+      { row: 1, reason: 'fewer_values_than_columns' },
+      { row: 2, reason: 'fewer_values_than_columns' },
+    ]);
+    expect(await emails()).toEqual([at('ben.stone')]);
+  });
+
+  it('takes a line break beside an address or a page as untidy, not as hidden rows', async () => {
+    const file = csv('a.csv', [
+      person('Ada', 'Reed', { email: `${at('ada.reed')}\n` }),
+      person('Ben', 'Stone', { source_url: '\r\nhttps://maple.example.org/people/ben' }),
+    ]);
+    const loaded = await load(file);
+    expect(loaded).toMatchObject({ quarantined: 0, rowsPossiblyMissing: 0 });
+    expect(await emails()).toEqual([at('ada.reed'), at('ben.stone')]);
+  });
+
+  it('still asks about an employer when the stored one is only named by a repeated address', async () => {
+    const on = (local: string): string => `${local}@shared.example.org`;
+    await load(csv('a.csv', [person('Cy', 'Fox', { organization: 'Alpha', email: on('cy') })]));
+    const loaded = await load(
+      csv('b.csv', [
+        person('Bo', 'Lee', { organization: 'Beta', email: on('bo') }),
+        person('Flo', 'Ives', { organization: 'Beta', email: on('flo') }),
+        person('Flo', 'Ives', { organization: 'Alpha', email: on('flo') }),
+      ]),
+      later,
+    );
+    expect(loaded.quarantinedByReason).toEqual({ organization_matched_under_another_name: 2 });
+    expect((await exported()).map((row) => [row[0], row[4]]).sort()).toEqual([
+      [on('cy'), 'Alpha'],
+      [on('flo'), 'Alpha'],
+    ]);
+  });
+
   it('sets aside both halves of a contact row cut in two, and a row with a value too many', async () => {
     const file = csv('a.csv', [
       person('Ada', 'Reed', { title: 'MathXTeacher' }),

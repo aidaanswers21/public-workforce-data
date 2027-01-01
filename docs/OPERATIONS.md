@@ -417,7 +417,7 @@ no personal data. The main reasons:
 | `organization_matched_under_another_name`               | Answer with one of the two flags above, then load the file again                                                                                                                                                                                    |
 | `published_name_differs_from_stored`                    | The address may belong to somebody new. Nothing about the stored person changed. Check who holds it                                                                                                                                                 |
 | `worked_out_name_differs_from_stored`                   | The same. The file worked the name out from the address                                                                                                                                                                                             |
-| `fewer_values_than_columns`, `more_values_than_columns` | The row is cut in two by a line break, or has an unquoted comma. Correct the file and load it under a new id                                                                                                                                        |
+| `fewer_values_than_columns`, `more_values_than_columns` | The row is cut by a line break, or has an unquoted comma. Correct the file and load it under a new id                                                                                                                                               |
 | `row_holds_other_rows`                                  | Correct the quotation mark or comma and load the file under a new id                                                                                                                                                                                |
 | `value_cannot_be_stored`, `value_too_long`              | Correct the value. A NUL character, a page address over 2,000 bytes or anything else over 1,000                                                                                                                                                     |
 | `state_not_recognized`                                  | Correct the `state` column. It takes a two letter code or the full name of a state or the District of Columbia                                                                                                                                      |
@@ -463,7 +463,13 @@ and the file is not marked complete. The other rows are stored. Correct the file
 and load it under a new id. A title or another value that honestly runs over
 several lines loads as usual. The line is drawn at a value with a line break that
 also holds an `@`, a web address or as many commas as a whole row, or a line
-break in a row with more values than columns.
+break in a row with more values than columns. A line break before or after a
+single word, such as one address, is ignored.
+
+A row that leaves off empty values at its end is read as if they were there. Two
+neighbouring rows that are together exactly one row long are the halves of a row
+cut by a line break: both are set aside as `fewer_values_than_columns`, and so is
+a row that ends before the `email` column.
 
 If a batch cannot be written the command stops and names the rows in it. Nothing
 from those rows is stored and everything before them is.
@@ -473,6 +479,15 @@ a finished file again changes nothing that is stored, though it can add rows tha
 were quarantined the first time. A later file updates title, unit and
 verification and adds to the verification history. A file older than what is
 stored adds history only.
+
+After a large first import, make sure the database has gathered statistics before
+the first export. Until then an export can be many times slower and can run into
+the 120 second limit. A hosted server normally does this by itself soon after a
+load: `last_analyze` or `last_autoanalyze` in `pg_stat_user_tables` is then set
+for `people`, `employment_assignments`, `email_addresses` and
+`email_validation_results`. If not, run `analyze;` as the owner of the tables.
+The import does not do it, because PostgreSQL skips tables the role does not own
+with only a warning, and the import would then report a step that did not happen.
 
 ### Domains that refuse address checks
 

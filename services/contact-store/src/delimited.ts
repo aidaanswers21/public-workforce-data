@@ -4,6 +4,7 @@ import { collapseWhitespace } from '@public-workforce/core';
 import { parseCsvStream } from '@public-workforce/jurisdiction-kit';
 
 export interface DelimitedRow {
+  /** A column the row ends before is absent. */
   values: Record<string, string>;
   /**
    * Values as read that run over more than one line. A quotation mark nobody
@@ -12,8 +13,11 @@ export interface DelimitedRow {
   multiline: string[];
   /** The row has a value beyond the last column, so its values may have shifted. */
   surplus: boolean;
-  /** The row ends before the last column, as half a row does. */
-  short: boolean;
+  /**
+   * This row and the one beside it are together exactly one row long, as the two
+   * halves of a row cut by a stray line break are.
+   */
+  half: boolean;
 }
 
 /**
@@ -28,7 +32,7 @@ export async function* readDelimited(
   what: string,
 ): AsyncGenerator<DelimitedRow> {
   let header: string[] | null = null;
-  let rows = 0;
+  let held: { row: DelimitedRow; width: number } | null = null;
   for await (const row of parseCsvStream(anyLineEnding(chunks))) {
     if (header === null) {
       if (row.some((value) => value.includes('\n')))
@@ -44,18 +48,24 @@ export async function* readDelimited(
       header = names;
       continue;
     }
-    rows += 1;
     const values: Record<string, string> = {};
-    for (const [index, name] of header.entries())
+    for (const [index, name] of header.slice(0, row.length).entries())
       values[name] = collapseWhitespace(row[index] ?? '');
-    yield {
-      values,
-      multiline: row.filter((value) => value.includes('\n')),
-      short: row.length < header.length,
-      surplus: row.slice(header.length).some((value) => value.trim().length > 0),
+    const half: boolean =
+      held !== null && !held.row.half && held.width + row.length === header.length + 1;
+    if (held !== null) yield half ? { ...held.row, half } : held.row;
+    held = {
+      row: {
+        values,
+        multiline: row.filter((value) => value.includes('\n')),
+        surplus: row.slice(header.length).some((value) => value.trim().length > 0),
+        half,
+      },
+      width: row.length,
     };
   }
-  if (rows === 0) throw new Error(`${what} has no rows`);
+  if (held === null) throw new Error(`${what} has no rows`);
+  yield held.row;
 }
 
 /**

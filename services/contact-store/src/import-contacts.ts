@@ -172,6 +172,7 @@ export async function importContactFile(
 
   const groups = new Map<string, EmployerGroup>();
   const domains = new Set<string>();
+  const listed = new Set<string>();
   // One file can list an address twice and disagree with itself. At most one of
   // those rows is stored.
   const leastSendable = new Map<string, EmailValidationStatus>();
@@ -179,7 +180,11 @@ export async function importContactFile(
     if (damage(read) !== null) return;
     const outcome = prepareRow(read.values, rowNumber, context);
     if (outcome.outcome === 'skipped_without_email') return;
-    if (outcome.outcome === 'prepared') addToGroups(groups, outcome.row);
+    if (outcome.outcome === 'prepared') {
+      const address = outcome.row.address?.normalized;
+      addToGroups(groups, outcome.row, address !== undefined && listed.has(address));
+      if (address !== undefined) listed.add(address);
+    }
     const check = outcome.outcome === 'prepared' ? outcome.row.address : outcome.check;
     if (check === null) return;
     domains.add(check.domain);
@@ -1003,7 +1008,12 @@ const HOLDS_OTHER_ROWS = 'row_holds_other_rows';
  *
  * A value may run over several lines. One that took in the rows after it because
  * a quotation mark was never closed holds an address or a page, or as many
- * commas as a row has, or leaves the row with values beyond the last column.
+ * commas as a row has, or leaves the row with values beyond the last column. One
+ * word with a line break beside it is only an untidy address or page.
+ *
+ * Spreadsheets leave off empty values at the end of a row, so a short row is
+ * read as if they were there. It is not trusted when it is half of a row cut in
+ * two, or ends before the email column.
  */
 function damage(row: DelimitedRow): string | null {
   const commasPerRow = CONTACT_FILE_COLUMNS.length - 1;
@@ -1011,12 +1021,14 @@ function damage(row: DelimitedRow): string | null {
     row.multiline.length > 0 &&
     (row.surplus ||
       row.multiline.some(
-        (value) => /@|:\/\//.test(value) || value.split(',').length > commasPerRow,
+        (value) =>
+          !/^\s*[^\s,]+\s*$/.test(value) &&
+          (/@|:\/\//.test(value) || value.split(',').length > commasPerRow),
       ))
   )
     return HOLDS_OTHER_ROWS;
   if (row.surplus) return 'more_values_than_columns';
-  return row.short ? 'fewer_values_than_columns' : null;
+  return row.half || !('email' in row.values) ? 'fewer_values_than_columns' : null;
 }
 
 function lineBreaks(row: DelimitedRow): number {
