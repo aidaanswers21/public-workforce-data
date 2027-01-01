@@ -385,10 +385,15 @@ the assignment: `entity_type` `employment_assignment`, field
 assignment's own source. An ended assignment that a newer file describes again is
 put back in force rather than copied.
 
-`validation_status` is the newest result by date. Of two with one date the less
-sendable stands. The result of a row that was set aside is kept only when it is
-not sendable or is less sendable than the newest one at any employer. It carries
-`rowSetAside` in `raw`, and a worse result with an older date still replaces it.
+`validation_status` is the newest result by date for one row. Of two with one date
+the less sendable stands. The result of a row that was set aside is kept only
+when it is not sendable or is less sendable than what is known at any employer.
+It carries `rowSetAside: true` in `email_validation_results.raw`, which is how
+everything that reads results tells it apart.
+
+An export judges the mailbox, not the row (`newestStatusSql`). The newest result
+from a stored row, at any employer, is the answer. Results from rows set aside on
+or after that date can only make it worse.
 
 An office address is stored in `email_addresses` with the class `general_inbox`
 and no `person_id`. No person is invented to hold it.
@@ -403,7 +408,7 @@ The rule needs at least 50 checked addresses, 90 percent of them `accept_all` or
 and nowhere else. An operator can also record or revoke one with a reason. A
 verdict never changes `email_addresses.validation_status` and has no part in
 suppression. The rule counts each address once, by its newest result at any
-employer. It withdraws only verdicts it made, and never brings back a
+employer, and leaves out results from rows that were set aside. It withdraws only verdicts it made, and never brings back a
 domain whose verdict an operator revoked. Rows are revoked once and never
 deleted.
 
@@ -423,7 +428,7 @@ marked `failed` were never in a file anybody received.
 Sendable means a published address that is not an office, and either `valid`, or
 `accept_all` or `unknown` at a domain with a verdict in force. `invalid`,
 `risky`, `unvalidated` and `error` never are, and no option changes that. The
-status is the newest one across every employer that holds the address, and the
+status is the one of the mailbox, as above, and the
 job exported is the one seen most recently.
 
 ## Suppression

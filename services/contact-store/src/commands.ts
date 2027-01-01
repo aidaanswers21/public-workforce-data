@@ -32,7 +32,8 @@ export const USAGE = `pnpm contacts <command>
 
 import reads only and reports what it would do until --apply is given.
 Every other command that changes something does so at once.
-report exits with an error when any row that is or may be a stop was not applied.`;
+report exits with an error when any row was not applied as written.
+import exits with an error when rows of the file may be missing from it.`;
 
 export interface CommandContext {
   client: SqlClient;
@@ -130,7 +131,7 @@ async function runImport(
         : {}),
       ...(apply ? {} : { next: 'nothing was written; add --apply to load the file' }),
     });
-    return 0;
+    return summary.rowsPossiblyMissing === 0 ? 0 : 1;
   } finally {
     await quarantine.close();
   }
@@ -176,7 +177,7 @@ async function runReport(
       context.clock,
     );
     print({ ...summary, quarantineFile: quarantine.path });
-    return summary.failedComplaints + summary.possibleStopsNotApplied === 0 ? 0 : 1;
+    return summary.failedComplaints + summary.rejected === 0 ? 0 : 1;
   } finally {
     await quarantine.close();
   }

@@ -8,6 +8,7 @@ import {
   normalizeKey,
   normalizeTitle,
   sendabilityRank,
+  sendableReason,
   sha256,
   type Clock,
   type NormalizedTitle,
@@ -53,6 +54,7 @@ import {
   prepareRow,
   type EmployerLabel,
   type AddressCheck,
+  type PreparedAddress,
   type PreparedRow,
   type PublishedName,
   type RowContext,
@@ -113,6 +115,16 @@ export interface ContactImportSummary {
   offices: { created: number; alreadyHeld: number };
   assignmentsChanged: number;
   validationResultsAdded: number;
+  /**
+   * Addresses whose check allowed an export before this file and does not after
+   * it, because of a row that was set aside.
+   */
+  loweredByRowsSetAside: number;
+  /**
+   * Line breaks inside rows that took in the rows after them: about how many
+   * rows were not read. Above zero the file is not marked complete.
+   */
+  rowsPossiblyMissing: number;
   phonesAdded: number;
   verdicts: DomainVerdictRun | null;
 }
@@ -160,10 +172,11 @@ export async function importContactFile(
 
   const groups = new Map<string, EmployerGroup>();
   const domains = new Set<string>();
-  // One file can list an address twice and disagree with itself.
+  // One file can list an address twice and disagree with itself. At most one of
+  // those rows is stored.
   const leastSendable = new Map<string, EmailValidationStatus>();
   const fileHash = await readRows(input.filePath, (read, rowNumber) => {
-    if (holdsOtherRows(read)) return;
+    if (damage(read) !== null) return;
     const outcome = prepareRow(read.values, rowNumber, context);
     if (outcome.outcome === 'skipped_without_email') return;
     if (outcome.outcome === 'prepared') addToGroups(groups, outcome.row);
@@ -244,6 +257,8 @@ export async function importContactFile(
     offices: { created: 0, alreadyHeld: 0 },
     assignmentsChanged: 0,
     validationResultsAdded: 0,
+    loweredByRowsSetAside: 0,
+    rowsPossiblyMissing: 0,
     phonesAdded: 0,
     verdicts: null,
   };
@@ -257,6 +272,7 @@ export async function importContactFile(
   const seenAddresses = new Set<string>();
   const seenWithoutEmail = new Set<string>();
   const newUnits = new Set<string>();
+  const lowered = new Set<string>();
   let batch: PlacedRow[] = [];
   let aside: AsideCheck[] = [];
   const setAside = async (
@@ -286,6 +302,7 @@ export async function importContactFile(
         titles,
         plan,
         newUnits,
+        lowered,
         mayChange: existingFile?.completedAt == null,
       });
     let outcome: BatchOutcome;
@@ -312,7 +329,11 @@ export async function importContactFile(
 
   const secondHash = await readRows(input.filePath, async (read, rowNumber) => {
     summary.rows += 1;
-    if (holdsOtherRows(read)) return reject(rowNumber, 'row_holds_other_rows');
+    const damaged = damage(read);
+    if (damaged !== null) {
+      if (damaged === HOLDS_OTHER_ROWS) summary.rowsPossiblyMissing += lineBreaks(read);
+      return reject(rowNumber, damaged);
+    }
     const outcome = prepareRow(read.values, rowNumber, context);
     if (outcome.outcome === 'skipped_without_email') {
       summary.skippedWithoutEmail += 1;
@@ -342,6 +363,7 @@ export async function importContactFile(
     await flushWhenFull();
   });
   await flush();
+  summary.loweredByRowsSetAside = lowered.size;
   if (secondHash !== fileHash) throw new Error('the file changed while it was being read');
 
   if (provenance !== null && fileId !== null) {
@@ -350,15 +372,16 @@ export async function importContactFile(
       domains: [...domains],
       sourceDocumentId: provenance.sourceDocumentId,
     });
-    await files.complete(fileId, {
-      rows: summary.rows,
-      skippedWithoutEmail: summary.skippedWithoutEmail,
-      quarantined: summary.quarantined,
-      quarantinedByReason: summary.quarantinedByReason,
-      organizationsCreated: summary.organizations.created,
-      people: summary.people,
-      offices: summary.offices,
-    });
+    if (summary.rowsPossiblyMissing === 0)
+      await files.complete(fileId, {
+        rows: summary.rows,
+        skippedWithoutEmail: summary.skippedWithoutEmail,
+        quarantined: summary.quarantined,
+        quarantinedByReason: summary.quarantinedByReason,
+        organizationsCreated: summary.organizations.created,
+        people: summary.people,
+        offices: summary.offices,
+      });
   }
   return summary;
 }
@@ -402,6 +425,8 @@ async function storeBatch(
     titles: TitleCache;
     plan: OrganizationPlan;
     newUnits: Set<string>;
+    /** Addresses a row set aside took off the lists, over the whole run. */
+    lowered: Set<string>;
     /**
      * False once this file has been loaded. A repeat then leaves alone whoever
      * it has already seen, and still updates a row that was set aside before.
@@ -438,6 +463,7 @@ async function storeBatch(
   );
 
   const checks = aside.map((entry) => entry.check);
+  const overruled = new Map<string, PreparedAddress>();
   const kept: {
     placed: PlacedRow;
     personId: Uuid | null;
@@ -530,6 +556,7 @@ async function storeBatch(
   const phones = new Map<string, PhoneWrite>();
   const observations: ObservationWrite[] = [];
   const results = new Map<Uuid, AddressValidationInput>();
+  const asideResults = new Map<Uuid, AddressValidationInput>();
   const seen = { people: [] as Uuid[], assignments: [] as Uuid[], addresses: [] as Uuid[] };
 
   for (const { placed, personId, isNew, email } of kept) {
@@ -631,6 +658,12 @@ async function storeBatch(
           links.push({ emailAddressId, employmentAssignmentId: assignmentId });
       }
       results.set(emailAddressId, validationOf(emailAddressId, row.address, run));
+      // Another row for this address, set aside, says something worse.
+      const least = leastOf(row.address, run);
+      if (sendabilityRank(least) > sendabilityRank(row.address.status)) {
+        asideResults.set(emailAddressId, asideResultOf(emailAddressId, row.address, run));
+        overruled.set(row.address.normalized, row.address);
+      }
     }
 
     const entity =
@@ -661,19 +694,32 @@ async function storeBatch(
   }
 
   const checkOf = new Map(checks.map((check) => [check.normalized, check]));
-  for (const held of await contacts.addressStandings([...checkOf.keys()])) {
-    const check = checkOf.get(held.addressNormalized);
+  const standings = await contacts.addressStandings([
+    ...new Set([...checkOf.keys(), ...overruled.keys()]),
+  ]);
+  for (const held of standings) {
+    const stored = overruled.get(held.addressNormalized);
+    const check = stored ?? checkOf.get(held.addressNormalized);
     if (check === undefined) continue;
-    for (const emailAddressId of held.emailAddressIds) {
-      if (results.has(emailAddressId)) continue;
-      const result = validationOf(emailAddressId, check, run);
-      if (lowers(result.status, held.status))
-        results.set(emailAddressId, { ...result, fromRowSetAside: true });
-    }
+    const status = leastOf(check, run);
+    if (!lowers(status, held.status)) continue;
+    for (const emailAddressId of held.emailAddressIds)
+      if (!results.has(emailAddressId))
+        asideResults.set(emailAddressId, asideResultOf(emailAddressId, check, run));
+
+    const usable = (value: EmailValidationStatus | null): boolean =>
+      value !== null && sendableReason(value, held.domainBlocksVerification) !== null;
+    if (
+      usable(held.status) &&
+      !usable(status) &&
+      (stored === undefined || usable(stored.status)) &&
+      (held.keptAt === null || run.observedAt >= held.keptAt)
+    )
+      run.lowered.add(held.addressNormalized);
   }
 
   if (run.provenance === null) {
-    outcome.validationResultsAdded = results.size;
+    outcome.validationResultsAdded = results.size + asideResults.size;
     outcome.phonesAdded = phones.size;
     return outcome;
   }
@@ -684,9 +730,10 @@ async function storeBatch(
   await contacts.relinkAddresses(links);
   outcome.phonesAdded = await contacts.recordPhones([...phones.values()], run.provenance);
   await contacts.recordObservations(observations, run.provenance);
-  outcome.validationResultsAdded = await new EmailValidationRepository(client).recordForAddresses([
-    ...results.values(),
-  ]);
+  const validations = new EmailValidationRepository(client);
+  outcome.validationResultsAdded =
+    (await validations.recordForAddresses([...results.values()])) +
+    (await validations.recordForAddresses([...asideResults.values()]));
   await contacts.markSeen('people', seen.people, run.observedAt);
   await contacts.markSeen('employment_assignments', seen.assignments, run.observedAt);
   await contacts.markSeen('email_addresses', seen.addresses, run.observedAt);
@@ -765,35 +812,44 @@ function settleAssignment(
   };
 }
 
-/**
- * The result a file gives for an address, as one answer per file.
- *
- * Where the file lists the address more than once and disagrees with itself
- * the least sendable result is the answer, and the row's own one is kept in
- * the raw record.
- */
+interface ResultRun {
+  artifactId: string;
+  observedAt: string;
+  leastSendable: ReadonlyMap<string, EmailValidationStatus>;
+}
+
+/** What one row says about its address. */
 function validationOf(
   emailAddressId: Uuid,
   check: AddressCheck,
-  run: {
-    artifactId: string;
-    observedAt: string;
-    leastSendable: ReadonlyMap<string, EmailValidationStatus>;
-  },
+  run: ResultRun,
 ): AddressValidationInput {
-  const status = run.leastSendable.get(check.normalized) ?? check.status;
   return {
     emailAddressId,
     provider: SUPPLIED_FILE_PROVIDER,
     providerRequestId: run.artifactId,
-    status,
-    raw: {
-      ...check.raw,
-      artifactId: run.artifactId,
-      ...(status === check.status ? {} : { resultOnThisRow: check.status }),
-    },
+    status: check.status,
+    raw: { ...check.raw, artifactId: run.artifactId },
     validatedAt: run.observedAt,
   };
+}
+
+/** What the rows that were set aside say: the least sendable result in the file. */
+function asideResultOf(
+  emailAddressId: Uuid,
+  check: AddressCheck,
+  run: ResultRun,
+): AddressValidationInput {
+  return {
+    ...validationOf(emailAddressId, check, run),
+    status: leastOf(check, run),
+    raw: { artifactId: run.artifactId },
+    fromRowSetAside: true,
+  };
+}
+
+function leastOf(check: AddressCheck, run: ResultRun): EmailValidationStatus {
+  return run.leastSendable.get(check.normalized) ?? check.status;
 }
 
 /**
@@ -940,14 +996,31 @@ async function readRows(
   return hash.digest('hex');
 }
 
+const HOLDS_OTHER_ROWS = 'row_holds_other_rows';
+
 /**
- * Whether a stray quotation mark made one row out of several.
+ * Why the values of a row cannot be trusted, or null.
  *
- * A value may run over two lines. One that swallowed rows also holds their
- * address or page, or leaves the row with more values than there are columns.
+ * A value may run over several lines. One that took in the rows after it because
+ * a quotation mark was never closed holds an address or a page, or as many
+ * commas as a row has, or leaves the row with values beyond the last column.
  */
-function holdsOtherRows(row: DelimitedRow): boolean {
-  return row.surplus || row.multiline.some((value) => /@|:\/\//.test(value));
+function damage(row: DelimitedRow): string | null {
+  const commasPerRow = CONTACT_FILE_COLUMNS.length - 1;
+  if (
+    row.multiline.length > 0 &&
+    (row.surplus ||
+      row.multiline.some(
+        (value) => /@|:\/\//.test(value) || value.split(',').length > commasPerRow,
+      ))
+  )
+    return HOLDS_OTHER_ROWS;
+  if (row.surplus) return 'more_values_than_columns';
+  return row.short ? 'fewer_values_than_columns' : null;
+}
+
+function lineBreaks(row: DelimitedRow): number {
+  return row.multiline.reduce((total, value) => total + value.split('\n').length - 1, 0);
 }
 
 function assertVerifiedOn(value: string, now: Date): void {

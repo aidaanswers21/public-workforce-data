@@ -38,6 +38,16 @@ export class ContactReportRepository {
     this.compliance = new ComplianceRepository(client);
   }
 
+  /** Those of the addresses that anybody here holds, exactly as written. */
+  async heldAddresses(addresses: readonly string[]): Promise<Set<string>> {
+    const held = await this.client.query<{ address: string }>(
+      `select distinct address_normalized as address from email_addresses
+       where address_normalized = any($1::text[])`,
+      [[...addresses]],
+    );
+    return new Set(held.rows.map((row) => row.address));
+  }
+
   async recordContacted(
     reports: readonly ContactReport[],
     source: ContactReportSource,

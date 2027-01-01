@@ -5,7 +5,7 @@ import type {
   Uuid,
 } from '@public-workforce/shared-types';
 import type { SqlClient } from '../client.js';
-import { NEWEST_STATUS } from './email-validation.js';
+import { newestStatusSql } from './email-validation.js';
 
 /** An organization a supplied file could be talking about. */
 export interface KnownOrganization {
@@ -321,6 +321,9 @@ export class SuppliedContactRepository {
       addressNormalized: string;
       /** Null when nobody has checked it. */
       status: EmailValidationStatus | null;
+      /** The date of its newest result from a stored row, if it has one. */
+      keptAt: Timestamp | null;
+      domainBlocksVerification: boolean;
       emailAddressIds: Uuid[];
     }[]
   > {
@@ -328,19 +331,33 @@ export class SuppliedContactRepository {
     const result = await this.client.query<{
       address_normalized: string;
       status: EmailValidationStatus | null;
+      kept_at: string | null;
+      blocks: boolean;
       ids: Uuid[];
     }>(
-      `select other.address_normalized, ${NEWEST_STATUS} as status,
-              array_agg(other.id order by other.id) as ids
-       from email_addresses other
-       left join email_validation_results result on result.id = other.latest_validation_result_id
-       where other.address_normalized = any($1::text[])
-       group by other.address_normalized`,
+      `select holder.address_normalized, standing.status,
+              to_char(nullif(standing.kept_at, '-infinity') at time zone 'UTC',
+                      'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as kept_at,
+              exists (
+                select 1 from email_domain_verdicts verdict
+                where verdict.domain = holder.domain and verdict.revoked_at is null
+                  and verdict.verdict = 'verification_blocked'
+              ) as blocks,
+              holder.ids
+       from (
+         select address_normalized, domain, array_agg(id order by id) as ids
+         from email_addresses where address_normalized = any($1::text[])
+         group by address_normalized, domain
+       ) holder
+       left join (${newestStatusSql('other.address_normalized = any($1::text[])')}) standing
+         on standing.address_normalized = holder.address_normalized`,
       [[...addresses]],
     );
     return result.rows.map((row) => ({
       addressNormalized: row.address_normalized,
       status: row.status,
+      keptAt: row.kept_at,
+      domainBlocksVerification: row.blocks,
       emailAddressIds: row.ids,
     }));
   }

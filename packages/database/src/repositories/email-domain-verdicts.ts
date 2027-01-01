@@ -10,7 +10,7 @@ import {
 import type { EmailDomainVerdictBasis, Timestamp, Uuid } from '@public-workforce/shared-types';
 import { runAtomically, type SqlClient } from '../client.js';
 import { ComplianceRepository } from './compliance.js';
-import { NEWEST_STATUS } from './email-validation.js';
+import { newestStatusSql } from './email-validation.js';
 import { IngestionRepository } from './ingestion.js';
 
 export interface EmailDomainVerdict {
@@ -46,7 +46,8 @@ export class EmailDomainVerdictRepository {
 
   /**
    * Apply the rule to every domain, or to the ones named. An address counts once,
-   * by its newest result at any employer.
+   * by its newest result at any employer. Results from rows that were set aside do
+   * not count: a verdict makes addresses usable, and such a row may not.
    *
    * The rule withdraws its own verdict when newer results no longer support it.
    * It never touches an operator's verdict, and it never re-records a domain
@@ -70,18 +71,12 @@ export class EmailDomainVerdictRepository {
         last_revoked_basis: EmailDomainVerdictBasis | null;
       }>(
         `with standing as (
-           select other.domain, ${NEWEST_STATUS} as status
-           from email_addresses other
-           left join email_validation_results result
-             on result.id = other.latest_validation_result_id
-           where $2::text[] is null or other.domain = any($2::text[])
-           group by other.domain, other.address_normalized
-           having bool_or(other.status = 'active')
+           ${newestStatusSql('$2::text[] is null or other.domain = any($2::text[])', { storedRowsOnly: true })}
          ), checked as (
            select domain, count(*)::int as checked,
                   (count(*) filter (where status::text = any($1::text[])))::int as inconclusive
            from standing
-           where status not in ('unvalidated', 'error')
+           where is_active and status not in ('unvalidated', 'error')
            group by domain
            having count(*) >= $3
          )

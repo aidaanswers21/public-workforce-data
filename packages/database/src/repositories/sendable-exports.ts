@@ -21,7 +21,7 @@ import type {
 } from '@public-workforce/shared-types';
 import type { SqlClient } from '../client.js';
 import { ComplianceRepository } from './compliance.js';
-import { NEWEST_STATUS } from './email-validation.js';
+import { newestStatusSql } from './email-validation.js';
 import { ExportPurposeRepository } from './export-purposes.js';
 import {
   SUPPRESSED_SUBTREES_CTE,
@@ -300,12 +300,13 @@ export class SendableExportRepository {
          where held.scope = 'person'
        ),
        judged as materialized (
-         select other.address_normalized, ${NEWEST_STATUS} as status,
-                bool_or(other.classification = 'general_inbox') as is_office
+         ${newestStatusSql('other.address_normalized in (select address_normalized from in_file)')}
+       ),
+       offices as materialized (
+         select other.address_normalized
          from in_file
          join email_addresses other on other.address_normalized = in_file.address_normalized
-         left join email_validation_results result on result.id = other.latest_validation_result_id
-         group by other.address_normalized
+         where other.classification = 'general_inbox'
        ),
        employer as materialized (
          select place.organization_id,
@@ -334,7 +335,7 @@ export class SendableExportRepository {
            select coalesce(duty.geographic_area_id, employer.geographic_area_id)
                     as geographic_area_id
          ) loc
-         where not judged.is_office
+         where in_file.address_normalized not in (select address_normalized from offices)
            and (judged.status = 'valid'
                 or (verdict.id is not null and judged.status::text = any($4::text[])))
            and ${SUPPRESSION_FILTER}
@@ -461,7 +462,7 @@ export class SendableExportRepository {
        candidate as materialized (
          select wanted.place, ea.id as email_address_id, ea.person_id, emp.id as assignment_id,
                 ea.address, ea.address_normalized, ea.domain, ea.classification,
-                mailbox.status as validation_status, ea.source_document_id as email_source_document_id,
+                standing.status as validation_status, ea.source_document_id as email_source_document_id,
                 p.first_name, p.last_name,
                 emp.title_published, emp.organization_id, emp.organizational_unit_id,
                 emp.source_document_id as assignment_source_document_id,
@@ -481,15 +482,12 @@ export class SendableExportRepository {
          ) emp on emp.person_id = p.id and emp.assignment_status = 'active'
          join organizations org on org.id = emp.organization_id and org.status = 'active'
          cross join lateral (
-           select ${NEWEST_STATUS} as status,
-                  (array_agg(
+           select (array_agg(
                      other.id order by other.last_seen_at desc, job.last_seen_at desc,
                                        other.first_seen_at desc, other.id desc
                    ) filter (where other.status = 'active' and employer.id is not null))[1]
                     as current_id
            from email_addresses other
-           left join email_validation_results result
-             on result.id = other.latest_validation_result_id
            left join people holder on holder.id = other.person_id and holder.status = 'active'
            left join employment_assignments job
              on job.id = other.employment_assignment_id and job.person_id = holder.id
@@ -498,6 +496,9 @@ export class SendableExportRepository {
              on employer.id = job.organization_id and employer.status = 'active'
            where other.address_normalized = ea.address_normalized
          ) mailbox
+         join lateral (
+           ${newestStatusSql('other.address_normalized = ea.address_normalized')}
+         ) standing on true
          left join lateral (
            select * from address_contact_rollups contacted
            where contacted.address_normalized = ea.address_normalized limit 1
@@ -525,8 +526,8 @@ export class SendableExportRepository {
          where ea.status = 'active'
            and ea.classification in ('published', 'decoded_published')
            and mailbox.current_id = ea.id
-           and ((mailbox.status = 'valid' and $4::boolean)
-                or (verdict.id is not null and mailbox.status::text = any($5::text[])))
+           and ((standing.status = 'valid' and $4::boolean)
+                or (verdict.id is not null and standing.status::text = any($5::text[])))
            and loc.state_code = $6
            and ($7::uuid is null or emp.organization_id = $7::uuid)
            and (rollup.address_normalized is null) = $8::boolean

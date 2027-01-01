@@ -12,6 +12,8 @@ export interface DelimitedRow {
   multiline: string[];
   /** The row has a value beyond the last column, so its values may have shifted. */
   surplus: boolean;
+  /** The row ends before the last column, as half a row does. */
+  short: boolean;
 }
 
 /**
@@ -49,6 +51,7 @@ export async function* readDelimited(
     yield {
       values,
       multiline: row.filter((value) => value.includes('\n')),
+      short: row.length < header.length,
       surplus: row.slice(header.length).some((value) => value.trim().length > 0),
     };
   }
@@ -57,12 +60,19 @@ export async function* readDelimited(
 
 /**
  * Old Mac files end a line with a carriage return alone, which the reader drops.
- * Every one becomes a line feed. The blank lines that makes are skipped anyway.
+ * One with no line feed after it becomes a line feed.
  */
 async function* anyLineEnding(chunks: AsyncIterable<Uint8Array>): AsyncGenerator<Uint8Array> {
+  let heldBack = false;
   for await (const chunk of chunks) {
-    const bytes = Uint8Array.from(chunk);
-    for (let at = bytes.indexOf(13); at !== -1; at = bytes.indexOf(13, at + 1)) bytes[at] = 10;
-    yield bytes;
+    if (chunk.length === 0) continue;
+    // A chunk can end between the two halves of a Windows line ending.
+    const bytes: Uint8Array = new Uint8Array(chunk.length + (heldBack ? 1 : 0));
+    bytes.set(chunk, heldBack ? 1 : 0);
+    if (heldBack) bytes[0] = 13;
+    for (let at = bytes.indexOf(13); at !== -1; at = bytes.indexOf(13, at + 1))
+      if (at + 1 < bytes.length && bytes[at + 1] !== 10) bytes[at] = 10;
+    heldBack = bytes[bytes.length - 1] === 13;
+    yield heldBack ? bytes.subarray(0, -1) : bytes;
   }
 }

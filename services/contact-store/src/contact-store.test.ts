@@ -1653,12 +1653,88 @@ describe('what has to hold when files disagree, arrive late or go wrong', () => 
     expect(code).toBe(1);
     expect(out).toMatchObject({
       possibleStopsNotApplied: 1,
-      suppressionsAdded: 0,
+      // A form nobody holds is suppressed as written, and still fails the run.
+      suppressionsAdded: reason === 'address_not_clear' ? 1 : 0,
       rejectedByReason: { [`${reason}_on_a_stop_request`]: 1 },
     });
     expect(
       await database.count('supplied_files', `kind = 'contact_report' and completed_at is null`),
     ).toBe(1);
+  });
+
+  it.each(['cy~v', 'cy=v', 'cy/v', 'cy#1', '-cy', "'cy"])(
+    'applies a stop for the unusual address %s@ when somebody here holds exactly that',
+    async (local) => {
+      await load(csv('a.csv', [person('Cy', 'Vale', { email: at(local) })]));
+      expect(await emails()).toEqual([at(local)]);
+      const path = report(`${at(local)},2026-12-10,opted_out`);
+      const { code, out } = await run('report', path, '--reported-by', 'sender', '--by', 'op');
+      expect(code).toBe(0);
+      expect(out).toMatchObject({ rejected: 0, stopsForAddressesNotHeld: 0, suppressionsAdded: 1 });
+      expect(await emails()).toEqual([]);
+    },
+  );
+
+  it('reads a dot after the domain as the same address, and suppresses an accented one as written', async () => {
+    await load(csv('a.csv', [person('Ada', 'Reed')]));
+    const command = (line: string) =>
+      run('report', report(line), '--reported-by', 'sender', '--by', 'op');
+    expect((await command(`${at('ada.reed')}.,2026-12-10,opted_out`)).code).toBe(0);
+    expect(await emails()).toEqual([]);
+    const accented = await command(`${at('josé')},2026-12-10,complained`);
+    expect(accented.code).toBe(1);
+    expect(accented.out).toMatchObject({
+      suppressionsAdded: 1,
+      rejectedByReason: { address_not_clear_on_a_stop_request: 1 },
+    });
+    const entries = await database.query(
+      `select distinct value from suppression_entries where scope = 'email' order by 1`,
+    );
+    expect(entries.rows).toEqual([{ value: at('ada.reed') }, { value: at('josé') }]);
+  });
+
+  it('counts stops for addresses nobody here holds', async () => {
+    await load(csv('a.csv', [person('Ada', 'Reed')]));
+    const { code, out } = await run(
+      'report',
+      report(
+        `${at('ada.reed')},2026-12-10,bounced`,
+        `${at('20ada.reed')},2026-12-10,opted_out`,
+        'bounces-ada.reed-maple.example.org@relay.example.org,2026-12-10,bounced',
+      ),
+      '--reported-by',
+      'sender',
+      '--by',
+      'op',
+    );
+    expect(code).toBe(0);
+    expect(out).toMatchObject({ stopsForAddressesNotHeld: 2, suppressionsAdded: 3 });
+  });
+
+  it('fails a report with a contact it cannot use, and records the rest', async () => {
+    const path = report(
+      `${at('ada.reed')},2026-12-30 09:00:00,contacted`,
+      `${at('ben.stone')},2026-12-30 09:00:00Z,contacted`,
+    );
+    for (const recorded of [1, 0]) {
+      const { code, out } = await run('report', path, '--reported-by', 'sender', '--by', 'op');
+      expect(code).toBe(1);
+      expect(out).toMatchObject({
+        recorded: { contacted: recorded },
+        possibleStopsNotApplied: 0,
+        rejectedByReason: { timestamp_not_usable: 1 },
+      });
+    }
+  });
+
+  it('lets a corrected report use the id of one refused for its header', async () => {
+    const path = join(directory, 'r.csv');
+    const args = ['report', path, '--reported-by', 'sender', '--by', 'op', '--artifact-id', 'day1'];
+    const row = `${at('ada.reed')},2026-12-10,opted_out\n`;
+    writeFileSync(path, `Address,Timestamp,Kind\n${row}`);
+    await expect(run(...args)).rejects.toThrow(/has no address/);
+    writeFileSync(path, `address,timestamp,kind\n${row}`);
+    expect((await run(...args)).code).toBe(0);
   });
 
   it('applies a stop it can read in a row that may hide another one, and still fails', async () => {
@@ -1720,9 +1796,48 @@ describe('what has to hold when files disagree, arrive late or go wrong', () => 
         quoted(person('Di', 'West', { title: `${q}Head of\nScience${q}` })),
       ].join('\n'),
     );
-    const loaded = await load(path);
-    expect(loaded.rejects).toEqual([{ row: 1, reason: 'row_holds_other_rows' }]);
-    expect(loaded.people.created).toBe(1);
+    for (const apply of [[], ['--apply']]) {
+      const { code, out } = await run(
+        ...['import', path, '--artifact-id', 'a', '--verified-on', '2026-12-01', '--by', 'op'],
+        ...apply,
+      );
+      expect(code).toBe(1);
+      expect(out).toMatchObject({
+        rows: 2,
+        quarantinedByReason: { row_holds_other_rows: 1 },
+        rowsPossiblyMissing: 2,
+        people: { created: 1 },
+      });
+    }
+    expect(await database.count('supplied_files', 'completed_at is null')).toBe(1);
+  });
+
+  it('loads a title that runs over two lines as an ordinary row', async () => {
+    const file = csv('a.csv', [person('Di', 'West', { title: 'Head of\r\nScience, Art' })]);
+    const { code, out } = await run(
+      ...['import', file, '--artifact-id', 'a', '--verified-on', '2026-12-01', '--by', 'op'],
+      '--apply',
+    );
+    expect(code).toBe(0);
+    expect(out).toMatchObject({ quarantined: 0, rowsPossiblyMissing: 0 });
+    expect(await database.count('supplied_files', 'completed_at is not null')).toBe(1);
+  });
+
+  it('sets aside both halves of a contact row cut in two, and a row with a value too many', async () => {
+    const file = csv('a.csv', [
+      person('Ada', 'Reed', { title: 'MathXTeacher' }),
+      person('Ben', 'Stone', { title: 'MathYTeacher', name_source: 'name-split' }),
+      person('Cy', 'Vale'),
+    ]);
+    const text = readFileSync(file, 'utf8');
+    writeFileSync(file, text.replace('MathXT', 'Math\rT').replace('MathYT', 'Math,T'));
+    const loaded = await load(file);
+    expect(loaded.rejects).toEqual([
+      { row: 1, reason: 'fewer_values_than_columns' },
+      { row: 2, reason: 'fewer_values_than_columns' },
+      { row: 3, reason: 'more_values_than_columns' },
+    ]);
+    expect(loaded).toMatchObject({ skippedWithoutEmail: 0, rowsPossiblyMissing: 0 });
   });
 
   it.each([
@@ -1764,6 +1879,96 @@ describe('what has to hold when files disagree, arrive late or go wrong', () => 
     await one('c', 'invalid', '2026-02-01');
     const held = await database.query('select validation_status from email_addresses');
     expect(held.rows).toEqual([{ validation_status: 'invalid' }]);
+  });
+
+  it.each(['aside', 'invalid'])(
+    'a row set aside never hides a bad result at another employer, with the %s file loaded first',
+    async (firstFile) => {
+      const email = 'ada@shared.example.org';
+      await load(
+        csv('a.csv', [
+          person('Ada', 'Reed', { organization: 'Alpha', email }),
+          person('Bo', 'Lee', { organization: 'Beta', email: 'bo@shared.example.org' }),
+        ]),
+        { verifiedOn: '2026-01-01' },
+      );
+      const aside = () =>
+        load(
+          csv('b.csv', [
+            person('Zoe', 'Quill', { organization: 'Alpha', email, result: 'unknown' }),
+          ]),
+          { artifactId: 'aside', verifiedOn: '2026-12-01' },
+        );
+      const invalid = () =>
+        load(
+          csv('c.csv', [person('Ada', 'Reed', { organization: 'Beta', email, result: 'invalid' })]),
+          {
+            artifactId: 'invalid',
+            verifiedOn: '2026-06-01',
+          },
+        );
+      for (const next of firstFile === 'aside' ? [aside, invalid] : [invalid, aside]) await next();
+      await new EmailDomainVerdictRepository(database, fixedClock(NOW)).record({
+        domain: 'shared.example.org',
+        reason: 'server refuses',
+        actor: 'operator',
+      });
+      expect(await emails()).toEqual(['bo@shared.example.org']);
+    },
+  );
+
+  it('rows set aside never create a domain verdict, and count once they are stored', async () => {
+    const people = (count: number, prefix: string, over: Row): Row[] =>
+      Array.from({ length: count }, (_value, index) => person(`${prefix}${index}`, 'Reed', over));
+    await load(csv('a.csv', [...people(55, 'P', {}), ...people(5, 'U', { result: 'unknown' })]));
+    const renamed = csv(
+      'b.csv',
+      people(55, 'P', { result: 'unknown', organization: 'Maple Valley ISD' }),
+    );
+    const waiting = await load(renamed, later);
+    expect(waiting).toMatchObject({ quarantined: 55, loweredByRowsSetAside: 55 });
+    expect(waiting.verdicts?.recorded).toEqual([]);
+    expect(await emails()).toEqual([]);
+
+    const accepted = await load(renamed, { ...later, nameMatches: 'accept' });
+    expect(accepted.verdicts?.recorded).toEqual([
+      { domain: 'maple.example.org', checked: 60, inconclusive: 60 },
+    ]);
+  });
+
+  it('a stored row that another row in its file contradicts does not feed a verdict either', async () => {
+    const twice = Array.from({ length: 55 }, (_value, index) => [
+      person(`P${index}`, 'Reed'),
+      person(`P${index}`, 'Reed', { result: 'unknown' }),
+    ]).flat();
+    const loaded = await load(csv('a.csv', twice));
+    expect(loaded.verdicts?.recorded).toEqual([]);
+    expect(await emails()).toEqual([]);
+  });
+
+  it('counts the addresses that rows set aside took off the lists, in a dry run too', async () => {
+    const people = (over: Row): Row[] =>
+      ['Ada', 'Ben', 'Cy'].map((first) => person(first, 'Reed', over));
+    await load(csv('a.csv', [...people({}), person('Di', 'Reed', { result: 'invalid' })]));
+    const bad = csv('b.csv', [
+      ...people({ vertical: 'Parks', result: 'invalid' }),
+      person('Di', 'Reed', { vertical: 'Parks', result: 'invalid' }),
+    ]);
+    for (const apply of [false, true])
+      expect(await load(bad, { ...later, apply })).toMatchObject({
+        quarantined: 4,
+        loweredByRowsSetAside: 3,
+      });
+    expect(await emails()).toEqual([]);
+    const old = csv('c.csv', people({ vertical: 'Parks', result: 'invalid', unit: 'Old' }));
+    const good = csv('d.csv', people({}));
+    await load(good, { artifactId: 'same-day', verifiedOn: later.verifiedOn });
+    expect(await emails()).toEqual([]);
+    await load(good, { artifactId: 'next-day', verifiedOn: '2026-12-21' });
+    expect(await emails()).toHaveLength(3);
+    const late = await load(old, { artifactId: 'old', verifiedOn: '2026-12-05' });
+    expect(late.loweredByRowsSetAside).toBe(0);
+    expect(await emails()).toHaveLength(3);
   });
 
   it('takes no title from a row whose worked out name is somebody else', async () => {
@@ -2085,7 +2290,9 @@ describe('what has to hold when files disagree, arrive late or go wrong', () => 
         { batchSize },
       );
       expect(await emails()).toEqual([at('cy.vale')]);
-      expect(await database.count('email_validation_results')).toBe(3);
+      // Both answers are kept, and the one from the row set aside says so.
+      expect(await database.count('email_validation_results', `raw ? 'rowSetAside'`)).toBe(2);
+      expect(await database.count('email_validation_results', `not raw ? 'rowSetAside'`)).toBe(3);
     },
   );
 
