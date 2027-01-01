@@ -36,6 +36,7 @@ export default defineConfig({
       '@public-workforce/crawler-worker': source('services/crawler-worker'),
       '@public-workforce/discovery-worker': source('services/discovery-worker'),
       '@public-workforce/validation-worker': source('services/validation-worker'),
+      '@public-workforce/contact-store': source('services/contact-store'),
     },
   },
   test: {

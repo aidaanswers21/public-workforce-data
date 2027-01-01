@@ -40,7 +40,8 @@
       ],
       "@public-workforce/crawler-worker": ["services/crawler-worker/src/index.ts"],
       "@public-workforce/discovery-worker": ["services/discovery-worker/src/index.ts"],
-      "@public-workforce/validation-worker": ["services/validation-worker/src/index.ts"]
+      "@public-workforce/validation-worker": ["services/validation-worker/src/index.ts"],
+      "@public-workforce/contact-store": ["services/contact-store/src/index.ts"]
     }
   },
   "include": ["**/*.test.ts", "scripts/**/*.ts", "tests/**/*.ts"],

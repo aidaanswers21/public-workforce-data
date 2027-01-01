@@ -35,6 +35,11 @@ const NEUTRAL_PACKAGES = [
   'services/crawler-worker/src/pipeline.ts',
   'services/discovery-worker/src',
   'services/validation-worker/src',
+  'services/contact-store/src/prepare-row.ts',
+  'services/contact-store/src/organizations.ts',
+  'services/contact-store/src/import-contacts.ts',
+  'services/contact-store/src/import-reports.ts',
+  'services/contact-store/src/commands.ts',
   'apps/admin/src',
   'apps/api/src',
 ];

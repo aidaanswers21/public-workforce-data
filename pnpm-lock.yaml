@@ -255,6 +255,30 @@ importers:
         specifier: workspace:*
         version: link:../shared-types
 
+  services/contact-store:
+    dependencies:
+      '@public-workforce/core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@public-workforce/crawler-worker':
+        specifier: workspace:*
+        version: link:../crawler-worker
+      '@public-workforce/database':
+        specifier: workspace:*
+        version: link:../../packages/database
+      '@public-workforce/jurisdiction-kit':
+        specifier: workspace:*
+        version: link:../../packages/jurisdiction-config/kit
+      '@public-workforce/sector-education':
+        specifier: workspace:*
+        version: link:../../packages/sectors/education
+      '@public-workforce/shared-types':
+        specifier: workspace:*
+        version: link:../../packages/shared-types
+      '@public-workforce/taxonomy':
+        specifier: workspace:*
+        version: link:../../packages/taxonomy
+
   services/crawler-worker:
     dependencies:
       '@aws-sdk/client-s3':

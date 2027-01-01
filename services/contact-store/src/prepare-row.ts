@@ -1,0 +1,302 @@
+import {
+  applyDataBoundary,
+  classifyEmail,
+  collapseWhitespace,
+  isOrganizationLabel,
+  isPersonalEmailDomain,
+  isSyntacticallyValidEmail,
+  normalizeOrganizationName,
+  normalizePhone,
+  normalizeUnitName,
+  parsePersonName,
+  type SourcePolicyRegistry,
+} from '@public-workforce/core';
+import type {
+  DirectoryVocabulary,
+  EmailClassification,
+  EmailValidationStatus,
+} from '@public-workforce/shared-types';
+
+/** The header a supplied contact file has to have, in any order. */
+export const CONTACT_FILE_COLUMNS = [
+  'state',
+  'vertical',
+  'organization',
+  'location',
+  'unit',
+  'first_name',
+  'last_name',
+  'name',
+  'title',
+  'email',
+  'quality',
+  'result',
+  'free',
+  'role',
+  'phone',
+  'source_url',
+  'name_source',
+] as const;
+
+/** What a file's own label for a kind of employer means in the taxonomy. */
+export interface EmployerLabel {
+  label: string;
+  organizationTypeCode: string;
+  sectorCode: string;
+  governmentLevelCode: string | null;
+}
+
+export interface PublishedName {
+  full: string;
+  prefix: string | null;
+  first: string | null;
+  middle: string | null;
+  last: string | null;
+  suffix: string | null;
+}
+
+export interface PreparedAddress {
+  published: string;
+  normalized: string;
+  domain: string;
+  classification: EmailClassification;
+  status: EmailValidationStatus;
+  raw: { quality: string | null; free: boolean; role: boolean };
+}
+
+export interface PreparedRow {
+  rowNumber: number;
+  /** An office row has an address and no person behind it. */
+  kind: 'person' | 'office';
+  stateCode: string;
+  employer: EmployerLabel;
+  organizationName: string;
+  organizationNameNormalized: string;
+  city: string | null;
+  unit: { name: string; nameNormalized: string; sourceValue: string } | null;
+  /** Null when the file worked the name out instead of reading it on a page. */
+  name: PublishedName | null;
+  nameSource: string | null;
+  title: string | null;
+  address: PreparedAddress | null;
+  phone: { value: string; valueNormalized: string; sourceValue: string } | null;
+  sourcePageUrl: string;
+  /** Optional values left out, by reason. The rest of the row is kept. */
+  dropped: string[];
+}
+
+export type RowOutcome =
+  | { outcome: 'prepared'; row: PreparedRow }
+  | { outcome: 'skipped_without_email' }
+  | { outcome: 'rejected'; reason: string };
+
+export interface RowContext {
+  labels: ReadonlyMap<string, EmployerLabel>;
+  vocabulary: Pick<
+    DirectoryVocabulary,
+    'sharedInboxLocalParts' | 'sharedInboxPrefixes' | 'organizationLabelWords'
+  >;
+  policies: SourcePolicyRegistry;
+  includeWithoutEmail: boolean;
+}
+
+/** The only name sources that mean somebody read the name on a page. */
+const PUBLISHED_NAME_SOURCES = new Set(['', 'name-split']);
+const OFFICE_NAME_SOURCE = 'department-label';
+
+const STATUS_BY_RESULT: ReadonlyMap<string, EmailValidationStatus> = new Map([
+  ['ok', 'valid'],
+  ['catch_all', 'accept_all'],
+  ['unknown', 'unknown'],
+  ['invalid', 'invalid'],
+]);
+
+/**
+ * Turn one row of a supplied file into what may be stored, or say why not.
+ *
+ * Looks at the row alone. Anything that needs the database, such as which
+ * organization this is or who already holds the address, is decided later.
+ */
+export function prepareRow(
+  values: Readonly<Record<string, string>>,
+  rowNumber: number,
+  context: RowContext,
+): RowOutcome {
+  const value = (column: (typeof CONTACT_FILE_COLUMNS)[number]): string =>
+    collapseWhitespace(values[column] ?? '');
+  const reject = (reason: string): RowOutcome => ({ outcome: 'rejected', reason });
+
+  const emailPublished = value('email');
+  if (emailPublished.length === 0 && !context.includeWithoutEmail)
+    return { outcome: 'skipped_without_email' };
+
+  const stateCode = value('state').toUpperCase();
+  if (!/^[A-Z]{2}$/.test(stateCode)) return reject('state_not_a_two_letter_code');
+  const employer = context.labels.get(value('vertical').toLowerCase());
+  if (employer === undefined) return reject('unknown_vertical_label');
+  const organizationName = value('organization');
+  const organizationNameNormalized = normalizeOrganizationName(organizationName, []);
+  if (organizationNameNormalized.length === 0) return reject('organization_missing');
+
+  const sourcePageUrl = value('source_url');
+  if (!isWebPage(sourcePageUrl)) return reject('source_page_missing_or_not_a_web_address');
+  if (context.policies.evaluate(sourcePageUrl).status === 'prohibited')
+    return reject('source_page_prohibited_by_policy');
+
+  const free = parseFlag(value('free'));
+  const role = parseFlag(value('role'));
+  if (free === null || role === null) return reject('flag_not_understood');
+
+  const dropped: string[] = [];
+  const nameSource = value('name_source');
+  const namePublished = value('name') || [value('first_name'), value('last_name')].join(' ').trim();
+  const isOffice =
+    role ||
+    nameSource.toLowerCase() === OFFICE_NAME_SOURCE ||
+    (namePublished.length > 0 &&
+      isOrganizationLabel(namePublished, context.vocabulary.organizationLabelWords));
+
+  const bounded = applyDataBoundary({
+    full_name_published: namePublished,
+    title_published: value('title'),
+    department_published: value('unit'),
+    organization_published: organizationName,
+    phone_published: value('phone'),
+  }).allowed;
+  if (bounded['organization_published'] === undefined)
+    return reject('organization_outside_data_boundary');
+  if (namePublished.length > 0 && bounded['full_name_published'] === undefined)
+    return reject('name_outside_data_boundary');
+  for (const [field, column] of [
+    ['title_published', 'title'],
+    ['department_published', 'unit'],
+    ['phone_published', 'phone'],
+  ] as const)
+    if (value(column).length > 0 && bounded[field] === undefined)
+      dropped.push(`${column}_outside_data_boundary`);
+
+  const name =
+    !isOffice && PUBLISHED_NAME_SOURCES.has(nameSource.toLowerCase()) && namePublished.length > 0
+      ? publishedName(namePublished, value('first_name'), value('last_name'))
+      : null;
+
+  let address: PreparedAddress | null = null;
+  if (emailPublished.length > 0) {
+    const normalized = emailPublished.toLowerCase();
+    if (!isSyntacticallyValidEmail(normalized)) return reject('email_not_an_address');
+    const domain = normalized.split('@')[1] ?? '';
+    if (free || isPersonalEmailDomain(domain)) return reject('personal_mail_domain');
+    const status = STATUS_BY_RESULT.get(value('result').toLowerCase());
+    if (status === undefined) return reject('verification_result_not_understood');
+    const classification = isOffice
+      ? 'general_inbox'
+      : classifyEmail({
+          address: normalized,
+          obfuscation: 'none',
+          origin: 'observed',
+          personName:
+            name === null
+              ? null
+              : { firstName: name.first, middleName: name.middle, lastName: name.last },
+          sharedInbox: {
+            localParts: context.vocabulary.sharedInboxLocalParts,
+            prefixes: context.vocabulary.sharedInboxPrefixes,
+          },
+        }).classification;
+    address = {
+      published: emailPublished,
+      normalized,
+      domain,
+      classification,
+      status,
+      raw: { quality: value('quality') || null, free, role },
+    };
+  } else if (isOffice) {
+    return reject('office_without_email');
+  } else if (name === null) {
+    return reject('no_email_and_no_published_name');
+  }
+
+  const unitValue = bounded['department_published'];
+  const unitName = unitValue === undefined ? '' : normalizeUnitName(unitValue);
+  const unitNormalized = unitName
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '');
+
+  const phoneValue = bounded['phone_published'];
+  const phone = phoneValue === undefined ? null : normalizePhone(phoneValue);
+  if (phoneValue !== undefined && phone === null) dropped.push('phone_not_usable');
+  if (isOffice && phone !== null) dropped.push('office_phone_not_stored');
+
+  return {
+    outcome: 'prepared',
+    row: {
+      rowNumber,
+      kind: isOffice ? 'office' : 'person',
+      stateCode,
+      employer,
+      organizationName,
+      organizationNameNormalized,
+      city: value('location') || null,
+      unit:
+        unitValue === undefined || unitNormalized.length === 0
+          ? null
+          : { name: unitName, nameNormalized: unitNormalized, sourceValue: unitValue },
+      name,
+      nameSource: nameSource || null,
+      title: bounded['title_published'] ?? null,
+      address,
+      phone:
+        phone === null || phoneValue === undefined || isOffice
+          ? null
+          : {
+              value: phone,
+              valueNormalized: phone.replace(/\D/g, ''),
+              sourceValue: phoneValue,
+            },
+      sourcePageUrl,
+      dropped,
+    },
+  };
+}
+
+/** The file's own split wins. Our parser only adds what the split cannot hold. */
+function publishedName(full: string, first: string, last: string): PublishedName {
+  const parsed = parsePersonName(full);
+  if (first.length === 0 && last.length === 0)
+    return {
+      full,
+      prefix: parsed.prefix,
+      first: parsed.firstName,
+      middle: parsed.middleName,
+      last: parsed.lastName,
+      suffix: parsed.suffix,
+    };
+  const same = (a: string, b: string | null): boolean => a.toLowerCase() === b?.toLowerCase();
+  const agrees = same(first, parsed.firstName) && same(last, parsed.lastName);
+  return {
+    full,
+    prefix: agrees ? parsed.prefix : null,
+    first: agrees ? parsed.firstName : first || null,
+    middle: agrees ? parsed.middleName : null,
+    last: agrees ? parsed.lastName : last || null,
+    suffix: agrees ? parsed.suffix : null,
+  };
+}
+
+function parseFlag(value: string): boolean | null {
+  const text = value.toLowerCase();
+  if (['', 'false', '0', 'no'].includes(text)) return false;
+  if (['true', '1', 'yes'].includes(text)) return true;
+  return null;
+}
+
+function isWebPage(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return (url.protocol === 'http:' || url.protocol === 'https:') && url.hostname.includes('.');
+  } catch {
+    return false;
+  }
+}
