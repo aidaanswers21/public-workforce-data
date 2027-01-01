@@ -116,6 +116,8 @@ export interface ObservationWrite {
   recordKey: string;
   field: 'source_page_url' | 'name_source';
   value: string;
+  /** The value exactly as the file had it. */
+  valueRaw: string;
   rowNumber: number;
 }
 
@@ -595,11 +597,11 @@ export class SuppliedContactRepository {
          source_document_version_id, evidence_class, entity_type, entity_id, record_key, field,
          value_raw, value_normalized, extraction_method_code, confidence, selector, observed_at
        )
-       select $2, 'contact', r.entity_type, r.entity_id, r.record_key, r.field, r.value,
+       select $2, 'contact', r.entity_type, r.entity_id, r.record_key, r.field, r.value_raw,
               r.value, $3, $4, 'row:' || r.row_number, $5
        from jsonb_to_recordset($1::jsonb) as r(
          entity_type text, entity_id uuid, record_key text, field text, value text,
-         row_number integer
+         value_raw text, row_number integer
        )
        on conflict (source_document_version_id, record_key, field) do nothing`,
       [
@@ -610,6 +612,7 @@ export class SuppliedContactRepository {
             record_key: observation.recordKey,
             field: observation.field,
             value: observation.value,
+            value_raw: observation.valueRaw,
             row_number: observation.rowNumber,
           })),
         ),

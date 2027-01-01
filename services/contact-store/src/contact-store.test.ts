@@ -266,7 +266,7 @@ describe('loading a supplied contact file', () => {
         person('B', 'One', { email: 'b.one@mail.example.net', free: 'true' }),
         person('B', 'Two', { email: 'b.two@gmail.com' }),
         person('B', 'Three', { vertical: 'Parks' }),
-        person('B', 'Four', { state: 'Texas' }),
+        person('B', 'Four', { state: 'Texass' }),
         person('B', 'Five', { organization: '' }),
         person('B', 'Six', { source_url: '' }),
         person('B', 'Seven', { result: 'maybe' }),
@@ -281,7 +281,7 @@ describe('loading a supplied contact file', () => {
       { row: 2, reason: 'personal_mail_domain' },
       { row: 3, reason: 'personal_mail_domain' },
       { row: 4, reason: 'unknown_vertical_label' },
-      { row: 5, reason: 'state_not_a_two_letter_code' },
+      { row: 5, reason: 'state_not_recognized' },
       { row: 6, reason: 'organization_missing' },
       { row: 7, reason: 'source_page_missing_or_not_a_web_address' },
       { row: 8, reason: 'verification_result_not_understood' },
@@ -294,6 +294,74 @@ describe('loading a supplied contact file', () => {
     expect(await database.count('people')).toBe(1);
     expect(loaded.quarantined).toBe(12);
     expect(loaded.quarantinedByReason['personal_mail_domain']).toBe(2);
+  });
+
+  it('takes a state by code or full name and stores the code', async () => {
+    const states = ['Alaska', 'alaska ', 'AK', 'ak', 'District of Columbia', 'Alask', 'ZZ', ''];
+    const loaded = await load(
+      csv(
+        'a.csv',
+        states.map((state, index) =>
+          person(`P${index}`, 'Reed', {
+            state,
+            ...(state.startsWith('District')
+              ? { organization: 'Plum District', email: 'p@plum.example.org' }
+              : {}),
+          }),
+        ),
+      ),
+    );
+    expect(loaded.rejects).toEqual(
+      [6, 7, 8].map((row) => ({ row, reason: 'state_not_recognized' })),
+    );
+    expect(loaded.people.created).toBe(5);
+    const stored = await database.query(
+      `select org.name, loc.state_code from organization_locations loc
+       join organizations org on org.id = loc.organization_id order by 1`,
+    );
+    expect(stored.rows).toEqual([
+      { name: 'Maple Valley District', state_code: 'AK' },
+      { name: 'Plum District', state_code: 'DC' },
+    ]);
+  });
+
+  it('reads the page behind a note on how it was got, and keeps the note', async () => {
+    const page = 'https://www.example.org/staff';
+    const capture = `commoncrawl:CC-MAIN-2024-51:20241206040714:${page}`;
+    const refused = [
+      `commoncrawl:CC-MAIN-2024-51:20241306040714:${page}`,
+      `commoncrawl:CC-MAIN-2024-51:20240230040714:${page}`,
+      `commoncrawl:CC-MAIN-2024-51:2024120604:${page}`,
+      `commoncrawl:20241206040714:${page}`,
+      `archive:${page}`,
+      `live:live:${page}`,
+      'live:ftp://example.org/staff',
+      'live:',
+      `live: ${page}`,
+      'commoncrawl:CC-MAIN-2024-51:20241206040714:javascript:alert(1)',
+    ];
+    const loaded = await load(
+      csv(
+        'a.csv',
+        [`live:${page}`, capture, ...refused].map((source_url, index) =>
+          person(`P${index}`, 'Reed', { source_url }),
+        ),
+      ),
+    );
+    expect(loaded.rejects).toEqual(
+      refused.map((_, index) => ({
+        row: index + 3,
+        reason: 'source_page_missing_or_not_a_web_address',
+      })),
+    );
+    const observed = await database.query(
+      `select value_raw, value_normalized from source_observations
+       where field = 'source_page_url' order by value_raw`,
+    );
+    expect(observed.rows).toEqual([
+      { value_raw: capture, value_normalized: page },
+      { value_raw: `live:${page}`, value_normalized: page },
+    ]);
   });
 
   it('never stores a worked out name, and still updates somebody already published', async () => {
@@ -545,8 +613,13 @@ describe('loading a supplied contact file', () => {
       `insert into source_policies (domain, collection_status, commercial_use_status, review_notes)
        values ('maple.example.org', 'prohibited', 'unknown', 'asked us not to')`,
     );
-    const loaded = await load(csv('a.csv', [person('Ada', 'Reed')]));
-    expect(loaded.quarantinedByReason).toEqual({ source_page_prohibited_by_policy: 1 });
+    const loaded = await load(
+      csv('a.csv', [
+        person('Ada', 'Reed'),
+        person('Ben', 'Stone', { source_url: 'live:https://maple.example.org/people/ben' }),
+      ]),
+    );
+    expect(loaded.quarantinedByReason).toEqual({ source_page_prohibited_by_policy: 2 });
     expect(await database.count('organizations')).toBe(0);
   });
 });

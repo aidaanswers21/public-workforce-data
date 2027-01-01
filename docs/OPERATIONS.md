@@ -391,17 +391,25 @@ row number, counted from the first row after the header and skipping blank lines
 and a reason. It holds
 no personal data. The main reasons:
 
-| Reason                                           | What to do                                                           |
-| ------------------------------------------------ | -------------------------------------------------------------------- |
-| `personal_mail_domain`                           | Nothing. A personal mailbox is out of scope                          |
-| `name_not_published_and_schema_requires_one`     | Wait for the schema change in `BACKLOG.md`, then load the file again |
-| `unknown_vertical_label`                         | Add the label to the sector pack's supplier labels                   |
-| `organization_domain_matches_several`            | Settle the duplicate organizations, then load the file again         |
-| `organization_name_matches_several`              | The same                                                             |
-| `organization_domain_and_name_disagree`          | Check which organization is meant and correct its mail domains       |
-| `address_domain_belongs_to_another_organization` | The same                                                             |
-| `address_held_by_several_people`                 | Settle the duplicate people                                          |
-| `source_page_prohibited_by_policy`               | Nothing. The policy stands                                           |
+| Reason                                           | What to do                                                                                                     |
+| ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------- |
+| `personal_mail_domain`                           | Nothing. A personal mailbox is out of scope                                                                    |
+| `name_not_published_and_schema_requires_one`     | Wait for the schema change in `BACKLOG.md`, then load the file again                                           |
+| `unknown_vertical_label`                         | Add the label to the sector pack's supplier labels                                                             |
+| `organization_domain_matches_several`            | Settle the duplicate organizations, then load the file again                                                   |
+| `organization_name_matches_several`              | The same                                                                                                       |
+| `organization_domain_and_name_disagree`          | Check which organization is meant and correct its mail domains                                                 |
+| `address_domain_belongs_to_another_organization` | The same                                                                                                       |
+| `address_held_by_several_people`                 | Settle the duplicate people                                                                                    |
+| `state_not_recognized`                           | Correct the `state` column. It takes a two letter code or the full name of a state or the District of Columbia |
+| `source_page_missing_or_not_a_web_address`       | Ask the supplier for the page. See the accepted forms below                                                    |
+| `source_page_prohibited_by_policy`               | Nothing. The policy stands                                                                                     |
+
+`source_url` is a web address, or a web address after one of two notes on how the
+supplier got the page: `live:` or
+`commoncrawl:<crawl id>:<capture time, 14 digits, UTC>:`. The address after the
+note is used as the source page and checked like any other. The whole value is
+kept in `value_raw` of the `source_page_url` observation.
 
 A run that stops part way is finished by running the same command again. Loading
 a finished file again changes nothing that is stored, though it can add rows that

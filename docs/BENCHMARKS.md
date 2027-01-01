@@ -59,6 +59,10 @@ one assignment, 1.02 addresses, 1.02 verification results, 1.33 observations,
 changes with size because each batch of 1,000 rows is a fixed number of
 statements and finds what it needs by index.
 
+The time for one export page is not independent of store size: it roughly doubled
+between the two sizes. The message of commit `1643713` says otherwise and is
+wrong on that point.
+
 These are not server numbers. An embedded database has no network between the
 importer and the data. Against a hosted one, each batch adds roughly fifteen to
 twenty round trips, and disk and processor are slower. That has not been

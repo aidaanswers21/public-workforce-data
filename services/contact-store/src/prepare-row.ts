@@ -81,6 +81,8 @@ export interface PreparedRow {
   address: PreparedAddress | null;
   phone: { value: string; valueNormalized: string; sourceValue: string } | null;
   sourcePageUrl: string;
+  /** What the file said, including how the supplier got the page. */
+  sourcePagePublished: string;
   /** Optional values left out, by reason. The rest of the row is kept. */
   dropped: string[];
 }
@@ -92,6 +94,8 @@ export type RowOutcome =
 
 export interface RowContext {
   labels: ReadonlyMap<string, EmployerLabel>;
+  /** Two letter code by lower case code and by lower case full name. */
+  states: ReadonlyMap<string, string>;
   vocabulary: Pick<
     DirectoryVocabulary,
     'sharedInboxLocalParts' | 'sharedInboxPrefixes' | 'organizationLabelWords'
@@ -130,15 +134,16 @@ export function prepareRow(
   if (emailPublished.length === 0 && !context.includeWithoutEmail)
     return { outcome: 'skipped_without_email' };
 
-  const stateCode = value('state').toUpperCase();
-  if (!/^[A-Z]{2}$/.test(stateCode)) return reject('state_not_a_two_letter_code');
+  const stateCode = context.states.get(value('state').toLowerCase());
+  if (stateCode === undefined) return reject('state_not_recognized');
   const employer = context.labels.get(value('vertical').toLowerCase());
   if (employer === undefined) return reject('unknown_vertical_label');
   const organizationName = value('organization');
   const organizationNameNormalized = normalizeOrganizationName(organizationName, []);
   if (organizationNameNormalized.length === 0) return reject('organization_missing');
 
-  const sourcePageUrl = value('source_url');
+  const sourcePagePublished = value('source_url');
+  const sourcePageUrl = pageAddress(sourcePagePublished);
   if (!isWebPage(sourcePageUrl)) return reject('source_page_missing_or_not_a_web_address');
   if (context.policies.evaluate(sourcePageUrl).status === 'prohibited')
     return reject('source_page_prohibited_by_policy');
@@ -256,6 +261,7 @@ export function prepareRow(
               sourceValue: phoneValue,
             },
       sourcePageUrl,
+      sourcePagePublished,
       dropped,
     },
   };
@@ -290,6 +296,28 @@ function parseFlag(value: string): boolean | null {
   if (['', 'false', '0', 'no'].includes(text)) return false;
   if (['true', '1', 'yes'].includes(text)) return true;
   return null;
+}
+
+/**
+ * The page behind a supplier's note on how it got the page.
+ *
+ * Two notes are known: `live:` and `commoncrawl:<crawl id>:<capture time>:`.
+ * Anything else comes back as it was, and is then refused for not being a web
+ * address.
+ */
+function pageAddress(published: string): string {
+  const live = /^live:(\S.*)$/.exec(published);
+  if (live !== null) return live[1] ?? '';
+  const capture = /^commoncrawl:CC-MAIN-\d{4}-\d{2}:(\d{14}):(\S.*)$/.exec(published);
+  return capture !== null && isCaptureTime(capture[1] ?? '') ? (capture[2] ?? '') : published;
+}
+
+/** Fourteen digits that name a real moment, `YYYYMMDDhhmmss` in UTC. */
+function isCaptureTime(digits: string): boolean {
+  const iso = digits.replace(/^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)$/, '$1-$2-$3T$4:$5:$6.000Z');
+  const moment = new Date(iso);
+  // A day such as 30 February rolls over instead of failing, so compare back.
+  return !Number.isNaN(moment.getTime()) && moment.toISOString() === iso;
 }
 
 function isWebPage(value: string): boolean {

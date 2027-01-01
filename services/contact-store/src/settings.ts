@@ -1,4 +1,8 @@
-import { buildTaxonomy, buildTitleRuleSet } from '@public-workforce/crawler-worker';
+import {
+  buildOrganizationSpineInventory,
+  buildTaxonomy,
+  buildTitleRuleSet,
+} from '@public-workforce/crawler-worker';
 import { educationSupplierLabels } from '@public-workforce/sector-education';
 import type { Taxonomy } from '@public-workforce/taxonomy';
 import type { ContactImportSettings } from './import-contacts.js';
@@ -14,6 +18,7 @@ export function buildContactImportSettings(
 ): ContactImportSettings {
   return {
     labels: educationSupplierLabels,
+    states: buildOrganizationSpineInventory().states,
     vocabulary: taxonomy.forScope({ sectorCode: 'education', governmentLevelCode: null })
       .vocabulary,
     titleRules: (scope) => buildTitleRuleSet(taxonomy, scope),

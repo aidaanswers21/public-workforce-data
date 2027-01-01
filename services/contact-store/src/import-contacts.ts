@@ -59,6 +59,7 @@ const BATCH_SIZE = 1_000;
 
 export interface ContactImportSettings {
   labels: readonly EmployerLabel[];
+  states: readonly { code: string; name: string }[];
   vocabulary: RowContext['vocabulary'];
   /** Title rules for one kind of employer. Called once per kind. */
   titleRules: (scope: { sectorCode: string; governmentLevelCode: string | null }) => TitleRuleSet;
@@ -138,6 +139,12 @@ export async function importContactFile(
     );
   const context: RowContext = {
     labels: new Map(settings.labels.map((label) => [label.label.toLowerCase(), label])),
+    states: new Map(
+      settings.states.flatMap(({ code, name }) => [
+        [code.toLowerCase(), code],
+        [name.toLowerCase(), code],
+      ]),
+    ),
     vocabulary: settings.vocabulary,
     policies: new SourcePolicyRegistry(await new SourcePolicyRepository(client).list()),
     includeWithoutEmail: input.includeWithoutEmail === true,
@@ -547,9 +554,19 @@ async function storeBatch(
       recordKey: sha256(`${run.artifactId}|${row.rowNumber}`),
       rowNumber: row.rowNumber,
     };
-    observations.push({ ...observation, field: 'source_page_url', value: row.sourcePageUrl });
+    observations.push({
+      ...observation,
+      field: 'source_page_url',
+      value: row.sourcePageUrl,
+      valueRaw: row.sourcePagePublished,
+    });
     if (row.nameSource !== null)
-      observations.push({ ...observation, field: 'name_source', value: row.nameSource });
+      observations.push({
+        ...observation,
+        field: 'name_source',
+        value: row.nameSource,
+        valueRaw: row.nameSource,
+      });
   }
 
   if (run.provenance === null) {

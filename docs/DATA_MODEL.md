@@ -362,7 +362,9 @@ found on, and a second observation only when the file said how the name was
 obtained. The importer does not write one observation per field. The file is the
 record of what every field said, it is kept, and the observation's selector
 gives the row number in it. The page is stored per person because it differs per
-person and nothing else holds it. `name_source` is stored because it decides
+person and nothing else holds it. Its `value_normalized` is the page address, and its
+`value_raw` is what the file said, which can include a crawl id and capture time.
+`name_source` is stored because it decides
 whether a name may be treated as published.
 
 Two people in a supplied file are told apart by email address. Their
