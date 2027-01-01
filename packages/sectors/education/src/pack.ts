@@ -119,6 +119,15 @@ export const educationSectorPack: SectorPack = {
       defaultSectorCode: 'education',
       typicallySubordinate: false,
     },
+    {
+      code: 'college_university',
+      name: 'College or university',
+      description:
+        'A public college, community college or university. A state body in some places and a special district in others, so its government level is recorded per organization.',
+      defaultGovernmentLevelCode: null,
+      defaultSectorCode: 'education',
+      typicallySubordinate: false,
+    },
   ],
 
   identifierSystems: [

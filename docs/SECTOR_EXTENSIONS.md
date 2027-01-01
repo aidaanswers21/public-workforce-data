@@ -102,11 +102,11 @@ neutral base defines them.
 
 Shipped today:
 
-| Pack                                   | Organization types                                                                                        |
-| -------------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| `@public-workforce/sector-education`   | `school_district`, `school`, `charter_organization`, `education_service_agency`, `state_education_agency` |
-| `@public-workforce/sector-state-local` | `state_board_commission`, `county_elected_office`, `municipal_utility`, `court`                           |
-| `@public-workforce/sector-federal`     | `federal_independent_agency`, `federal_regional_office`, `federal_laboratory`                             |
+| Pack                                   | Organization types                                                                                                              |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `@public-workforce/sector-education`   | `school_district`, `school`, `charter_organization`, `education_service_agency`, `state_education_agency`, `college_university` |
+| `@public-workforce/sector-state-local` | `state_board_commission`, `county_elected_office`, `municipal_utility`, `court`                                                 |
+| `@public-workforce/sector-federal`     | `federal_independent_agency`, `federal_regional_office`, `federal_laboratory`                                                   |
 
 The neutral base carries 18 organization types, 40 role categories, 18 job
 families and 50 title rules. Composing all three shipped packs produces 30
