@@ -262,6 +262,35 @@ independent review and the human owner; it is not approval.
   held too.
 - **An employer that moves to a mail domain another one owns needs its
   `email_domains` edited by hand.** Neither flag settles it and no command does.
+- **A repeated or set aside row can still settle which employer is meant.** None
+  of these raises a verification result:
+  - A row that only repeats an address still creates its employer, because
+    `storableRows` in `organizations.ts` counts it. A later file then matches
+    that employer by name.
+  - A row set aside for another reason, such as a different person's name, still
+    counts as the file naming its employer outright.
+  - When a file names the stored employer only through a repeated address, the
+    other employer's rows are set aside until somebody answers, and the repeated
+    person is stored at the stored employer. Answering with
+    `--keep-name-matches-apart` on a second load leaves that person there. Giving
+    the same answer on the first load puts them at the other employer.
+- **A contact row cut by a stray line break is not always told apart from a short
+  one.** Two neighbouring rows that are together one row long count as halves.
+  The limits, each with what an operator sees:
+  - A row cut inside its first cell also sets aside the good row before it. A row
+    of 16 values cut just before the page also sets aside the good row after it.
+    The sign is a good row listed as `fewer_values_than_columns` beside the
+    pieces.
+  - **A row of 16 values cut inside the page address is stored with a wrong,
+    shortened source page**, and the command exits zero. A reviewer's run saw
+    this at 13 of 140 cut positions. The sign is one quarantined row, the
+    leftover piece. Before short rows were accepted, such rows were set aside.
+  - A row with a worked out name that is broken twice, in the page and just before
+    the last value, is stored as if the name were published, and the command exits
+    zero. The sign is two quarantined rows.
+  - The rule relies on the `email` column being in the second half of the header.
+    It is the tenth of 17 today. A layout with `email` early would weaken it, and
+    nothing warns about that.
 - **Phones on office rows are counted and not stored.**
 
 ## Contact store

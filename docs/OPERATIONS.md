@@ -374,6 +374,12 @@ DATABASE_URL=... pnpm contacts import ./people.csv \
 This reads only. It reports what would be created, matched, updated and set
 aside. Add `--apply` to write.
 
+**First remove footer lines, totals and section headings from the file.** A line
+of one or two cells beside a full row looks like the other half of a row cut in
+two. The import then sets aside that line and the real person beside it, both as
+`fewer_values_than_columns` in the quarantine file, and still exits zero. Blank
+lines and lines of only spaces are fine.
+
 Before applying, read `matchedUnderAnotherName`. Those employers share a mail
 domain with a stored employer of the same kind that has another name. It can be
 one employer written two ways, or two employers on one mail system, and the file
