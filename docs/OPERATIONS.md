@@ -372,9 +372,22 @@ DATABASE_URL=... pnpm contacts import ./people.csv \
 ```
 
 This reads only. It reports what would be created, matched, updated and set
-aside. Add `--apply` to write. Before applying, read `matchedUnderAnotherName`:
-those employers were matched on their mail domain although the file uses a
-different name.
+aside. Add `--apply` to write.
+
+Before applying, read `matchedUnderAnotherName`. Those employers share a mail
+domain with a stored employer of the same kind that has another name. It can be
+one employer written two ways, or two employers on one mail system, and the file
+does not say which. Their rows are set aside until you answer for the whole file:
+
+- `--accept-name-matches`: every one listed is the stored employer.
+- `--keep-name-matches-apart`: none is. Each becomes an employer of its own,
+  flagged for review.
+
+Load the same file again with the answer and the waiting rows are picked up. The
+answer is not remembered, so the next file asks again for an accepted match.
+Employers of different kinds are never matched, whatever domain they share.
+Employers that are new and arrive together in one file are kept apart without
+asking.
 
 - `--artifact-id` is a name you choose for this file. It can never name a
   different file later.
@@ -401,6 +414,9 @@ no personal data. The main reasons:
 | `organization_domain_and_name_disagree`          | Check which organization is meant and correct its mail domains                                                 |
 | `address_domain_belongs_to_another_organization` | The same                                                                                                       |
 | `address_held_by_several_people`                 | Settle the duplicate people                                                                                    |
+| `organization_matched_under_another_name`        | Answer with one of the two flags above, then load the file again                                               |
+| `published_name_differs_from_stored`             | The address may belong to somebody new. Nothing about the stored person changed. Check who holds it            |
+| `value_cannot_be_stored`, `value_too_long`       | Correct the value. A NUL character, a page address over 2,000 bytes or anything else over 1,000                |
 | `state_not_recognized`                           | Correct the `state` column. It takes a two letter code or the full name of a state or the District of Columbia |
 | `source_page_missing_or_not_a_web_address`       | Ask the supplier for the page. See the accepted forms below                                                    |
 | `source_page_prohibited_by_policy`               | Nothing. The policy stands                                                                                     |
@@ -410,6 +426,14 @@ supplier got the page: `live:` or
 `commoncrawl:<crawl id>:<capture time, 14 digits, UTC>:`. The address after the
 note is used as the source page and checked like any other. The whole value is
 kept in `value_raw` of the `source_page_url` observation.
+
+A row that is set aside still counts as a check of its address: if the address is
+readable and already stored, its verification result is added to the history.
+When one file lists an address more than once with different results, the least
+sendable one is used.
+
+If a batch cannot be written the command stops and names the rows in it. Nothing
+from those rows is stored and everything before them is.
 
 A run that stops part way is finished by running the same command again. Loading
 a finished file again changes nothing that is stored, though it can add rows that
@@ -440,10 +464,21 @@ is `contacted`, `bounced`, `opted_out` or `complained`. A time needs its zone. A
 date alone means midnight UTC. This writes at once: there is no dry run, because
 an opt-out should not wait for a second command. Loading it again is safe.
 
-Check the result every time. A reason ending in `_on_a_stop_request` is somebody
-asking not to be contacted whose row could not be read: suppress that address by
-hand. `failedComplaints` above zero exits with an error: load the same file
-again. `complaintsToReview` are in the complaint review queue.
+An exit code of zero means every stop in the file was honoured. Anything else
+means look at the result:
+
+- `possibleStopsNotApplied` counts rows that are or may be a stop and suppressed
+  nobody: the address could not be read, or the kind is not one of the four. The
+  quarantine file lists them with a reason ending in `_on_a_stop_request`.
+  Suppress those addresses by hand, or correct the file and load it as a new one.
+  The original file keeps failing and is never marked complete.
+- `failedComplaints` above zero: load the same file again.
+
+`Name <address>` is read as the address. A bounce, opt-out or complaint with a
+readable address is applied even when its time cannot be read. It is then dated
+when the file was first loaded, the suppression entry or complaint says so, and
+`stopsWithUnreadableTime` counts it. `complaintsToReview` are in the complaint
+review queue.
 
 ### Suppress one address or domain
 
@@ -467,7 +502,14 @@ cannot widen it. `--organization` takes an organization id. An employer with
 locations in more than one state is left out unless the person's own work
 location is recorded.
 
-The file is written to a `.partial` name and moved into place when complete.
+An address is judged by its newest result at any employer that holds it. Somebody
+recorded at several employers is offered once, for the job seen most recently.
+
+The file is written to a `.partial` name. When the last row is in it every
+address is checked again against suppression and the newest results. If one
+fails, or the file cannot be written, the partial file is removed, the export is
+marked failed and the command says so: run it again. Otherwise it is moved into
+place, and `suppression_checked_at` is the time of that last check.
 Take a fresh export for each use: a list does not learn about later opt-outs. Until a
 contact report comes back, the store does not know a list was used, so a second
 export offers the same people again.

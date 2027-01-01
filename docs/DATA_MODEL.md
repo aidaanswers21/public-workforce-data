@@ -373,6 +373,21 @@ equal a key built from a name, so collected people are identified exactly as
 before. A supplied row first looks for the person who already holds the address
 at that organization, whoever recorded them.
 
+If the published name differs from the stored one the row is set aside, because
+an address can pass to somebody new. Case, spacing, accents and a middle name or
+suffix that only one side has do not count as a difference.
+
+`employment_assignments.source_document_id` is the source of the title. When one
+file gives the title and another the unit, the unit's source is an observation on
+the assignment: `entity_type` `employment_assignment`, field
+`organizational_unit`. Without one for the current unit, both came from the
+assignment's own source. An ended assignment that a newer file describes again is
+put back in force rather than copied.
+
+Every readable result in a file is kept for an address already stored, even when
+its row is set aside. `validation_status` is the newest result by date. Of two
+with one date the less sendable stands.
+
 An office address is stored in `email_addresses` with the class `general_inbox`
 and no `person_id`. No person is invented to hold it.
 
@@ -394,14 +409,19 @@ deleted.
 file. The key is the event, so a report loaded twice adds nothing. Addresses
 nobody here holds are kept, because an opt-out has to be honoured if the address
 arrives later. **`address_contact_rollups`** keeps the latest contact per address
-so "longest rested first" is an index order.
+so "longest rested first" is an index order. A stop whose time could not be read
+is dated with the file's `recorded_at`. The suppression entry's reason, or the
+complaint's notes, say so.
 
 **`export_addresses`** lists the addresses in one sendable export with their
-position, the status they had and why they counted as sendable.
+position, the status they had and why they counted as sendable. Rows of an export
+marked `failed` were never in a file anybody received.
 
 Sendable means a published address that is not an office, and either `valid`, or
 `accept_all` or `unknown` at a domain with a verdict in force. `invalid`,
-`risky`, `unvalidated` and `error` never are, and no option changes that.
+`risky`, `unvalidated` and `error` never are, and no option changes that. The
+status is the newest one across every employer that holds the address, and the
+job exported is the one seen most recently.
 
 ## Suppression
 

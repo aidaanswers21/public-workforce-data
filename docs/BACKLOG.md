@@ -247,8 +247,15 @@ independent review and the human owner; it is not approval.
 - **Organizations created from a supplied file need review.** They carry
   `needs_identity_review`, no jurisdiction and no government level, so a
   suppression on a jurisdiction or a level cannot reach them until somebody
-  fills those in. Suppression by person, address, domain, organization, area,
-  source, purpose and everything does.
+  fills those in. Nor can one on a county or any other area below the state: the
+  file gives a town name, which does not settle the county, so none is stored.
+  Suppression by person, address, domain, organization, state, source, purpose
+  and everything does.
+- **Answers about employers on a shared mail domain are per file.** The two flags
+  cover every match in the file, and an accepted match is asked about again in
+  the next one. Recording the other name on the organization would end that.
+- **An address that may have passed to somebody new keeps the old name.** The row
+  is set aside and the stored person stays exportable until somebody decides.
 - **Phones on office rows are counted and not stored.**
 
 ## Contact store
@@ -261,7 +268,7 @@ independent review and the human owner; it is not approval.
   recorded policy is `prohibited` and counts pages with no policy on record. It
   does not require a policy row for the supplier.
 - **Files leave the store when they are written.** An opt-out recorded after an
-  export finished is not in that file. `export_addresses` says which files hold
+  export's last check is not reflected in that file. `export_addresses` says which files hold
   an address, but nothing recalls them.
 
 ## Crawling

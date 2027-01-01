@@ -125,9 +125,12 @@ The tests that carry the generalization and persistence guarantees:
 - `tests/title-taxonomy.test.ts`, 68 tests: scoped title resolution across all
   three sector packs, including nine titles one vertical owns and another uses
   differently.
-- `services/contact-store/src/contact-store.test.ts`, 39 tests: supplied files,
+- `services/contact-store/src/contact-store.test.ts`, 62 tests: supplied files,
   organization matching, domain verdicts, contact reports and the sendable
-  export against every suppression scope.
+  export against every suppression scope, and files that disagree, arrive late or
+  hold values that cannot be stored.
+- `services/contact-store/src/export-write-failure.test.ts`, 1 test: a full disk
+  leaves no partial file and a failed export.
 - `services/validation-worker/src/candidates.test.ts`, 9 tests: the email
   candidate generator against real PostgreSQL, which is the only thing that
   would have caught its parameter-count defect.
