@@ -97,6 +97,10 @@ describe('migrate', () => {
       '0019',
       '0020',
       '0021',
+      '0022',
+      '0023',
+      '0024',
+      '0025',
     ]);
     const audit = await database.query<{ sequence_number: string; valid: boolean }>(
       `select sequence_number,
@@ -148,6 +152,10 @@ describe('rollback', () => {
     const migrations = loadMigrations();
     const reverted = await rollback(database, migrations, '0007');
     expect(reverted).toEqual([
+      '0025',
+      '0024',
+      '0023',
+      '0022',
       '0021',
       '0020',
       '0019',
@@ -189,6 +197,10 @@ describe('rollback', () => {
 
     const migrations = loadMigrations();
     expect(await rollback(database, migrations, '0011')).toEqual([
+      '0025',
+      '0024',
+      '0023',
+      '0022',
       '0021',
       '0020',
       '0019',
@@ -223,6 +235,10 @@ describe('rollback', () => {
       '0019',
       '0020',
       '0021',
+      '0022',
+      '0023',
+      '0024',
+      '0025',
     ]);
     expect(await database.count('complaints')).toBe(1);
     expect(await database.count('suppression_entries')).toBe(1);

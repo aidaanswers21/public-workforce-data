@@ -141,6 +141,11 @@ describe('structural guarantees', () => {
       'employment_assignments',
       'email_addresses',
       'contact_points',
+      'supplied_files',
+      'email_domain_verdicts',
+      'contact_reports',
+      'address_contact_rollups',
+      'export_addresses',
     ]) {
       expect(names, `${table} is missing a provenance constraint`).toContain(
         `${table}_has_provenance`,
@@ -219,6 +224,11 @@ describe('structural guarantees', () => {
       'email_addresses',
       'education_organization_attributes',
       'organization_website_candidates',
+      'supplied_files',
+      'email_domain_verdicts',
+      'contact_reports',
+      'address_contact_rollups',
+      'export_addresses',
     ];
     for (const table of tables) {
       const column = await database.query<{ is_nullable: string }>(

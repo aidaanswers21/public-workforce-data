@@ -54,6 +54,21 @@ export const EMAIL_VALIDATION_STATUSES = [
 ] as const;
 export type EmailValidationStatus = (typeof EMAIL_VALIDATION_STATUSES)[number];
 
+/** What can be concluded about a whole mail domain. Never a status of one address. */
+export const EMAIL_DOMAIN_VERDICT_KINDS = ['verification_blocked'] as const;
+export type EmailDomainVerdictKind = (typeof EMAIL_DOMAIN_VERDICT_KINDS)[number];
+
+export const EMAIL_DOMAIN_VERDICT_BASES = ['rule', 'operator'] as const;
+export type EmailDomainVerdictBasis = (typeof EMAIL_DOMAIN_VERDICT_BASES)[number];
+
+/** Files an operator hands over, as opposed to pages this platform fetched. */
+export const SUPPLIED_FILE_KINDS = ['contact_file', 'contact_report'] as const;
+export type SuppliedFileKind = (typeof SUPPLIED_FILE_KINDS)[number];
+
+/** What the separate contacting system may report about one address. */
+export const CONTACT_REPORT_KINDS = ['contacted', 'bounced', 'opted_out', 'complained'] as const;
+export type ContactReportKind = (typeof CONTACT_REPORT_KINDS)[number];
+
 /**
  * `ExtractionMethod` and `ObfuscationKind` deliberately live in `@public-workforce/taxonomy`
  * as controlled reference data, not here.
