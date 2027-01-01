@@ -50,6 +50,7 @@ time a new kind of public body appears will stop being extended.
 | Compliance (0008)          | `suppression_entries`, `complaints`, `exports`, `audit_events`                                                                                                                                                                                                                         |
 | Extensions (0009)          | `education_organization_attributes`                                                                                                                                                                                                                                                    |
 | Corrections (0011)         | `organization_identity_evidence`                                                                                                                                                                                                                                                       |
+| Contact store (0022-0025)  | `supplied_files`, `email_domain_verdicts`, `contact_reports`, `address_contact_rollups`, `export_addresses`                                                                                                                                                                            |
 
 ## Organizations
 
@@ -342,6 +343,63 @@ deliverability claim.
 candidate can only be `promoted` when `validation_status = 'valid'` and
 `promoted_at` is set. `accept_all` does not qualify, because a catch-all domain
 tells you about the domain, not the mailbox.
+
+## Contact store
+
+Files an operator hands over, what they say about mail domains, when people were
+last contacted, and which addresses left in an export. Nothing here sends
+anything or talks to a system that does.
+
+**`supplied_files`** is one row per file: its artifact id, SHA-256, row counts,
+the operator's note, and for a contact file the day its address checks were run.
+It sits beside one `source_documents` row and one `source_document_versions`
+row, and everything derived from the file cites that document. One artifact id
+names one set of bytes, for good.
+
+A supplied person costs about six rows: the person, the assignment, the address,
+one verification result, one observation holding the public page the person was
+found on, and a second observation only when the file said how the name was
+obtained. The importer does not write one observation per field. The file is the
+record of what every field said, it is kept, and the observation's selector
+gives the row number in it. The page is stored per person because it differs per
+person and nothing else holds it. `name_source` is stored because it decides
+whether a name may be treated as published.
+
+Two people in a supplied file are told apart by email address. Their
+`identity_key` is the organization plus `email:` and the address, which cannot
+equal a key built from a name, so collected people are identified exactly as
+before. A supplied row first looks for the person who already holds the address
+at that organization, whoever recorded them.
+
+An office address is stored in `email_addresses` with the class `general_inbox`
+and no `person_id`. No person is invented to hold it.
+
+A name that was worked out from an address is never stored. `people`
+requires `full_name_published`, so a person known only by a worked out name
+cannot be stored at all yet and is set aside. See `BACKLOG.md`.
+
+**`email_domain_verdicts`** records that a mail domain refuses address checks.
+The rule needs at least 50 checked addresses, 90 percent of them `accept_all` or
+`unknown`. Both numbers are constants in `packages/core/src/email/sendability.ts`
+and nowhere else. An operator can also record or revoke one with a reason. A
+verdict never changes `email_addresses.validation_status` and has no part in
+suppression. The rule withdraws only verdicts it made, and never brings back a
+domain whose verdict an operator revoked. Rows are revoked once and never
+deleted.
+
+**`contact_reports`** is append only: an address, what happened (`contacted`,
+`bounced`, `opted_out`, `complained`), when, who reported it, and the report
+file. The key is the event, so a report loaded twice adds nothing. Addresses
+nobody here holds are kept, because an opt-out has to be honoured if the address
+arrives later. **`address_contact_rollups`** keeps the latest contact per address
+so "longest rested first" is an index order.
+
+**`export_addresses`** lists the addresses in one sendable export with their
+position, the status they had and why they counted as sendable.
+
+Sendable means a published address that is not an office, and either `valid`, or
+`accept_all` or `unknown` at a domain with a verdict in force. `invalid`,
+`risky`, `unvalidated` and `error` never are, and no option changes that.
 
 ## Suppression
 

@@ -258,7 +258,7 @@ export class SendableExportRepository {
    *
    * Each half walks one index and looks at nothing else. Everything that needs
    * a join, suppression included, is decided in `readPage` for these addresses
-   * only, so a page costs the same whatever the size of the store.
+   * only, so no page reads the whole store.
    */
   private async readCandidates(
     at: Timestamp,

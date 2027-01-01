@@ -233,6 +233,37 @@ independent review and the human owner; it is not approval.
 - **Fuzzy organization matching**, behind a review queue. Deliberately absent
   now: silent fuzzy matching is worse than a visible unmatched count.
 
+- **People known only by a worked out name.** A supplied file marks names that
+  were derived from an address. Storing one as published would be false, and
+  `people.full_name_published` is `NOT NULL`, so these rows are quarantined as
+  `name_not_published_and_schema_requires_one`. Resolution: a migration that
+  makes the column nullable and adds a place for an unpublished name with how it
+  was obtained, plus every reader that assumes a name (`ExportablePersonRow`,
+  the people export, search, the published pairs behind pattern learning, and
+  candidate generation). Loading the same file again then picks the rows up.
+- **People without an address are not joined to the same person with one.** With
+  `--include-without-email` a person is identified by organization, name and
+  unit. If a later file gives them an address they become a second person.
+- **Organizations created from a supplied file need review.** They carry
+  `needs_identity_review`, no jurisdiction and no government level, so a
+  suppression on a jurisdiction or a level cannot reach them until somebody
+  fills those in. Suppression by person, address, domain, organization, area,
+  source, purpose and everything does.
+- **Phones on office rows are counted and not stored.**
+
+## Contact store
+
+- **Automatic hand off between systems.** Contact reports arrive as files an
+  operator loads, and sendable lists leave as files an operator takes. There is
+  deliberately no endpoint, queue or connection to a mail system here. Adding
+  one is a separate decision.
+- **Source policy for supplied files.** The importer refuses a page whose
+  recorded policy is `prohibited` and counts pages with no policy on record. It
+  does not require a policy row for the supplier.
+- **Files leave the store when they are written.** An opt-out recorded after an
+  export finished is not in that file. `export_addresses` says which files hold
+  an address, but nothing recalls them.
+
 ## Crawling
 
 - **Browser rendering is implemented as an optional guarded transport.** Chromium
@@ -267,7 +298,8 @@ extraction have both failed.
 
 - **A real provider implementation** behind `EmailValidationProvider`. The
   interface, batching and promotion rules are done; no vendor is wired in.
-- **Bounce feedback** into `suppression_entries` with source `bounce`.
+- **Bounce feedback** works from a report file (`pnpm contacts report`). Nothing
+  delivers the file automatically.
 
 ## Admin
 

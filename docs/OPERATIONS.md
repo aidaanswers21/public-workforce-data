@@ -350,6 +350,120 @@ page, a small approved sample first, read the failures, then widen. Not before.
 For multi-state roster preparation, full collection runs, browser installation,
 worker concurrency, and streaming exports, see `STATEWIDE_COLLECTION.md`.
 
+## Supplied contact files, reports and sendable lists
+
+One command, `pnpm contacts`, and a required `DATABASE_URL`. No database is ever
+chosen implicitly. Original files stay in private storage and are never
+committed.
+
+A database that existed before migration 0022 needs the migrations and then its
+reference data seeded again, which adds the new organization type:
+
+```bash
+DATABASE_URL=... pnpm db:migrate
+DATABASE_URL=... pnpm contacts seed-reference
+```
+
+### Load a contact file
+
+```bash
+DATABASE_URL=... pnpm contacts import ./people.csv \
+  --artifact-id supplier-2026-12 --verified-on 2026-12-01 --by "your name"
+```
+
+This reads only. It reports what would be created, matched, updated and set
+aside. Add `--apply` to write. Before applying, read `matchedUnderAnotherName`:
+those employers were matched on their mail domain although the file uses a
+different name.
+
+- `--artifact-id` is a name you choose for this file. It can never name a
+  different file later.
+- `--verified-on` is the day the address checks were run. The file does not say,
+  so find out. Never guess it: it decides which result is the newest.
+- `--archive-key` records where the original is kept in private storage. It is
+  fixed at the first load, so give it then.
+- `--note` is stored with the file.
+- `--include-without-email` also keeps people with no address. Without it they
+  are skipped and counted.
+
+Rows that cannot be stored go to a quarantine file beside the original, with a
+row number, counted from the first row after the header and skipping blank lines,
+and a reason. It holds
+no personal data. The main reasons:
+
+| Reason                                           | What to do                                                           |
+| ------------------------------------------------ | -------------------------------------------------------------------- |
+| `personal_mail_domain`                           | Nothing. A personal mailbox is out of scope                          |
+| `name_not_published_and_schema_requires_one`     | Wait for the schema change in `BACKLOG.md`, then load the file again |
+| `unknown_vertical_label`                         | Add the label to the sector pack's supplier labels                   |
+| `organization_domain_matches_several`            | Settle the duplicate organizations, then load the file again         |
+| `organization_name_matches_several`              | The same                                                             |
+| `organization_domain_and_name_disagree`          | Check which organization is meant and correct its mail domains       |
+| `address_domain_belongs_to_another_organization` | The same                                                             |
+| `address_held_by_several_people`                 | Settle the duplicate people                                          |
+| `source_page_prohibited_by_policy`               | Nothing. The policy stands                                           |
+
+A run that stops part way is finished by running the same command again. Loading
+a finished file again changes nothing that is stored, though it can add rows that
+were quarantined the first time. A later file updates title, unit and
+verification and adds to the verification history. A file older than what is
+stored adds history only.
+
+### Domains that refuse address checks
+
+```bash
+DATABASE_URL=... pnpm contacts verdicts list
+DATABASE_URL=... pnpm contacts verdicts evaluate --by "your name"
+DATABASE_URL=... pnpm contacts verdicts record --domain example.org --reason "..." --by "your name"
+DATABASE_URL=... pnpm contacts verdicts revoke --domain example.org --reason "..." --by "your name"
+```
+
+The rule also runs by itself after every applied import, for the domains in that
+file. A revoked domain stays revoked until somebody records it again.
+
+### Load a contact report
+
+```bash
+DATABASE_URL=... pnpm contacts report ./report.csv --reported-by "system name" --by "your name"
+```
+
+CSV or NDJSON (by file extension) with `address`, `timestamp` and `kind`, which
+is `contacted`, `bounced`, `opted_out` or `complained`. A time needs its zone. A
+date alone means midnight UTC. This writes at once: there is no dry run, because
+an opt-out should not wait for a second command. Loading it again is safe.
+
+Check the result every time. A reason ending in `_on_a_stop_request` is somebody
+asking not to be contacted whose row could not be read: suppress that address by
+hand. `failedComplaints` above zero exits with an error: load the same file
+again. `complaintsToReview` are in the complaint review queue.
+
+### Suppress one address or domain
+
+```bash
+DATABASE_URL=... pnpm contacts suppress --email person@example.org --reason "..." --by "your name"
+DATABASE_URL=... pnpm contacts suppress --domain example.org --reason "..." --by "your name"
+```
+
+### Export the sendable people of one state
+
+```bash
+DATABASE_URL=... pnpm contacts export --state TX --purpose <approved-purpose> \
+  --output ./tx.csv --by "your name" --limit 5000 --min-rest-days 30
+```
+
+The purpose has to be approved already, as for every other export. No migration
+or command here approves one, and the production blockers in `BACKLOG.md` still
+apply. Never contacted people come first, then those contacted longest ago.
+`--status` narrows the result to some of `valid`, `accept_all` and `unknown` and
+cannot widen it. `--organization` takes an organization id. An employer with
+locations in more than one state is left out unless the person's own work
+location is recorded.
+
+The file is written to a `.partial` name and moved into place when complete.
+Take a fresh export for each use: a list does not learn about later opt-outs. Until a
+contact report comes back, the store does not know a list was used, so a second
+export offers the same people again.
+
 ## Replaying legacy Texas contact exports
 
 Legacy accepted-contact NDJSON can be checked without pretending that it is a

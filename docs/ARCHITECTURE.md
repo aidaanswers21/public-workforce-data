@@ -18,6 +18,7 @@ services/
   crawler-worker     fetchers, ingestion, approved-batch worker, fixture crawl CLI
   discovery-worker   finds an organization's directory and records a target
   validation-worker  candidate generation and validation-provider driving
+  contact-store      supplied contact files, domain verdicts, contact reports, sendable export
 
 packages/
   shared-types       closed enums, entities, and the adapter contract

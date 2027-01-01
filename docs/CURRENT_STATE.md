@@ -1,6 +1,6 @@
 # Current state
 
-Last updated: 2026-09-09. Phase: foundation generalized across six levels of
+Last updated: 2026-12-31. Phase: foundation generalized across six levels of
 government, then corrected against an independent architecture review. No
 production crawl run.
 
@@ -9,7 +9,7 @@ production crawl run.
 | Capability                                                                                                        | Status                                                         |
 | ----------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
 | Monorepo, strict TypeScript, lint, typecheck (sources and tests), build, tests                                    | Working                                                        |
-| Schema: 55 tables in the local harness, 14 reference tables, enums, constraints, triggers                         | Working, tested against real Postgres                          |
+| Schema: 60 tables in the local harness, 14 reference tables, enums, constraints, triggers                         | Working, tested against real Postgres                          |
 | Migrations up and down, checksum guard                                                                            | Working                                                        |
 | Controlled reference data seeded from the composed taxonomy                                                       | Working                                                        |
 | Sector packs: education, state and local government, federal government                                           | Working                                                        |
@@ -45,6 +45,10 @@ production crawl run.
 | Governed, project-scoped CSV download in the hosted console                                                       | Working locally, deployment required                           |
 | Repeatable Supabase PostgREST default-deny check and scheduled workflow                                           | Working locally, CI environment secrets required               |
 | Cross-worker one-active-job-per-domain guard, page and error batch stops                                          | Working                                                        |
+| Supplied contact files: bulk import, identity by address, quarantine with reasons                                 | Working locally on made up rows, no real file loaded           |
+| Domain verification verdicts, by rule and by operator                                                             | Working locally                                                |
+| Contact reports from a file: last contacted date, bounces, opt-outs and complaints into suppression               | Working locally                                                |
+| Sendable export for one state, never contacted first, with the addresses of each export recorded                  | Working locally, no export purpose approved                    |
 | Persistent embedded fixture database                                                                              | Working: `pnpm local:setup`                                    |
 | Fixture crawl end to end                                                                                          | Working: `pnpm crawl:fixture`                                  |
 
@@ -69,6 +73,13 @@ production crawl run.
   documented in `BACKLOG.md` with their risk, resolution, required tests and
   what each one blocks. No live source may be fetched and no real outreach
   export may be used until the applicable ones are resolved.
+- **Migrations 0022 to 0025 are not applied to any hosted database**, and no real
+  contact file has been loaded. A hosted database also needs its reference data
+  seeded again before the first load, because the education pack gained an
+  organization type. See `OPERATIONS.md`.
+- **People whose name was worked out from their address are not stored.** The
+  schema requires a published name. They go to the quarantine file. See
+  `BACKLOG.md`.
 - **Some reserved environment variables remain visibly unwired.** Crawl-limit
   overrides, validation-provider and n8n settings are declared in
   `.env.example` and read by nothing. Crawler identity and the five private
@@ -114,6 +125,9 @@ The tests that carry the generalization and persistence guarantees:
 - `tests/title-taxonomy.test.ts`, 68 tests: scoped title resolution across all
   three sector packs, including nine titles one vertical owns and another uses
   differently.
+- `services/contact-store/src/contact-store.test.ts`, 39 tests: supplied files,
+  organization matching, domain verdicts, contact reports and the sendable
+  export against every suppression scope.
 - `services/validation-worker/src/candidates.test.ts`, 9 tests: the email
   candidate generator against real PostgreSQL, which is the only thing that
   would have caught its parameter-count defect.
