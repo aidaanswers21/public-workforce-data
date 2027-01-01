@@ -87,7 +87,10 @@ export async function importContactReports(
   const readRows = (): AsyncGenerator<ReportRow> =>
     isNdjson ? readNdjson(input.filePath) : readCsv(input.filePath);
   // Before anything is recorded, so a file refused here does not use up its id.
-  if ((await readRows().next()).done === true) throw new Error('the report has no rows');
+  const opening = readRows();
+  const isEmpty = (await opening.next()).done === true;
+  await opening.return(undefined);
+  if (isEmpty) throw new Error('the report has no rows');
   const sha256 = await hashFile(input.filePath);
   const file = await new SuppliedFileRepository(client, clock).record({
     kind: 'contact_report',
