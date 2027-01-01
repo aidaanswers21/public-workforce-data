@@ -19,6 +19,7 @@ import {
   loadMigrations,
   migrate,
   seedReferenceData,
+  type SqlClient,
 } from '@public-workforce/database';
 import {
   CONTACT_FILE_COLUMNS,
@@ -233,7 +234,17 @@ try {
 
   const exported = async (name: string, limit?: number): Promise<void> => {
     const started = performance.now();
-    const result = await new SendableExportRepository(database).stream(
+    // The last check is one statement, and a server limits how long one may take.
+    let lastCheck = 0;
+    const measured: SqlClient = {
+      query: async (text, params) => {
+        const asked = performance.now();
+        const answer = await database.query(text, params);
+        if (text.includes('still_sendable')) lastCheck = (performance.now() - asked) / 1_000;
+        return answer as never;
+      },
+    };
+    const result = await new SendableExportRepository(measured).stream(
       {
         stateCode: 'TX',
         purpose: 'benchmark',
@@ -244,7 +255,7 @@ try {
     );
     const seconds = (performance.now() - started) / 1_000;
     process.stdout.write(
-      `${name}: ${result.rowCount.toLocaleString('en-US')} rows, ${result.pages} pages, ${seconds.toFixed(1)} s, ${((seconds * 1_000) / result.pages).toFixed(0)} ms per page\n`,
+      `${name}: ${result.rowCount.toLocaleString('en-US')} rows, ${result.pages} pages, ${seconds.toFixed(1)} s, ${(((seconds - lastCheck) * 1_000) / result.pages).toFixed(0)} ms per page, last check ${lastCheck.toFixed(1)} s\n`,
     );
   };
   await exported('export, first 10,000', 10_000);

@@ -10,6 +10,7 @@ import {
   SendableExportRepository,
   TABLE_NAMES,
   TestDatabase,
+  type SqlClient,
 } from '@public-workforce/database';
 import { buildTaxonomy } from '@public-workforce/crawler-worker';
 import { csvRow, fixedClock, urlHash } from '@public-workforce/core';
@@ -648,6 +649,7 @@ describe('settling which organization a row means', () => {
           email: 'd@cedar.example.edu',
         }),
       ]),
+      { nameMatches: 'accept' },
     );
     expect(loaded.organizations).toMatchObject({
       created: 2,
@@ -952,10 +954,10 @@ describe('contact reports', () => {
     expect(loaded.rejectedByReason).toEqual({
       address_not_usable: 1,
       timestamp_not_usable: 2,
-      timestamp_not_usable_on_a_stop_request: 1,
       contacted_in_the_future: 1,
-      kind_not_known: 1,
+      kind_not_known_on_a_stop_request: 1,
     });
+    expect(loaded).toMatchObject({ possibleStopsNotApplied: 1, stopsWithUnreadableTime: 1 });
   });
 });
 
@@ -1402,5 +1404,654 @@ describe('the contacts command', () => {
     expect((await run(...args)).out).toMatchObject({ rowCount: 1, output });
     expect(readFileSync(output, 'utf8').split('\r\n')).toHaveLength(3);
     await expect(run(...args)).rejects.toThrow(/already exists/);
+  });
+});
+
+describe('what has to hold when files disagree, arrive late or go wrong', () => {
+  const at = (local: string): string => `${local}@maple.example.org`;
+  const later = { artifactId: 'file-2', verifiedOn: '2026-12-20' };
+
+  beforeEach(async () => {
+    await new ExportPurposeRepository(database).approve({
+      code: 'test_outreach',
+      description: 'made up purpose for tests',
+      owner: 'tests',
+      approvedBy: 'tests',
+    });
+  });
+
+  async function exported(stateCode = 'TX'): Promise<string[][]> {
+    let text = '';
+    await new SendableExportRepository(database, undefined, 2).stream(
+      { stateCode, purpose: 'test_outreach', requestedBy: 'operator' },
+      (chunk) => {
+        text += chunk;
+        return Promise.resolve();
+      },
+    );
+    return text
+      .trimEnd()
+      .split('\r\n')
+      .slice(1)
+      .map((line) => line.split(','));
+  }
+  const emails = async (): Promise<(string | undefined)[]> =>
+    (await exported()).map((row) => row[0]).sort();
+
+  const report = (...lines: string[]): string => {
+    const path = join(directory, `report-${lines.length}-${Math.random()}.csv`);
+    writeFileSync(path, `address,timestamp,kind\n${lines.join('\n')}\n`);
+    return path;
+  };
+  const loadReport = (filePath: string, client: SqlClient = database) =>
+    importContactReports(
+      client,
+      { filePath, reportedBy: 'sending-system', recordedBy: 'operator' },
+      fixedClock(NOW),
+    );
+  const run = async (...args: string[]) => {
+    const lines: string[] = [];
+    const code = await runContactsCommand(args, {
+      client: database,
+      settings,
+      seedReference: () => Promise.resolve({}),
+      print: (line) => lines.push(line),
+      clock: fixedClock(NOW),
+    });
+    return { code, out: JSON.parse(lines.join('\n')) as Record<string, unknown> };
+  };
+
+  /** Somebody a crawl collected, with a key built from the name. */
+  async function collected(
+    addresses: string[],
+    over: Partial<Parameters<IngestionRepository['ingestPerson']>[0]> = {},
+  ): Promise<string> {
+    const organizationId = (
+      await database.query<{ id: string }>(
+        `select id from organizations where name = 'Maple Valley District'`,
+      )
+    ).rows[0]?.id as string;
+    const person = await new IngestionRepository(database).ingestPerson({
+      organizationId,
+      organizationalUnitId: null,
+      dutyLocationId: null,
+      fullNamePublished: 'Ada Reed',
+      nameParts: {
+        prefix: null,
+        firstName: 'Ada',
+        middleName: null,
+        lastName: 'Reed',
+        suffix: null,
+      },
+      identityKey: `${organizationId}|reed-ada`,
+      recordKey: 'record-1',
+      titlePublished: 'Aide',
+      titleNormalized: 'Aide',
+      roleCategoryCode: 'other',
+      jobFamilyCode: 'unknown',
+      seniorityCode: 'unknown',
+      specialty: null,
+      normalizationMethod: 'rule_table',
+      normalizationRuleSource: null,
+      taxonomyVersion: '1',
+      normalizationConfidence: 0.5,
+      departmentPublished: null,
+      sourceDocumentId: await sourceDocument(),
+      crawlRunId: null,
+      extractionMethod: 'file_import',
+      confidence: 0.9,
+      observedAt: '2026-06-01T00:00:00.000Z',
+      emails: addresses.map((address) => ({
+        address,
+        addressNormalized: address,
+        domain: address.split('@')[1] ?? '',
+        localPart: address.split('@')[0] ?? '',
+        classification: 'published' as const,
+        obfuscation: 'none' as const,
+        sourceValue: address,
+      })),
+      ...over,
+    });
+    return person.personId;
+  }
+
+  it.each([
+    ['another employer', { organization: 'Beta' }],
+    ['an employer in another state', { organization: 'Beta', state: 'OK' }],
+  ])('keeps an address out once its newest result, at %s, is invalid', async (_name, over) => {
+    const shared = (local: string): string => `${local}@shared.example.org`;
+    await load(
+      csv('a.csv', [
+        person('Ada', 'Reed', { organization: 'Alpha', email: shared('ada') }),
+        person('Bo', 'Lee', { email: shared('bo'), ...over }),
+      ]),
+    );
+    await load(
+      csv('b.csv', [
+        person('Ada', 'Reed', { email: shared('ada'), result: 'invalid', ...over }),
+        person('Cy', 'Fox', { organization: 'Alpha', email: shared('cy') }),
+      ]),
+      later,
+    );
+    const all = [...(await exported()), ...(await exported('OK'))].map((row) => row[0]);
+    expect(all.sort()).toEqual([shared('bo'), shared('cy')]);
+  });
+
+  it('honours every stop with a readable address, and fails the run for any it cannot apply', async () => {
+    const people = ['Ada', 'Ben', 'Cy', 'Di', 'Eve'].map((first) => person(first, 'Reed'));
+    await load(csv('a.csv', people));
+    const readable = report(
+      `${at('ada.reed')},2026-12-10 09:00:00,opted_out`,
+      `${at('ben.reed')},12/10/2026,complained`,
+      `"Reed, Di <${at('di.reed')}>",2026-12-10,opted_out`,
+    );
+    const command = (path: string) =>
+      run('report', path, '--reported-by', 'sending-system', '--by', 'op');
+    const first = await command(readable);
+    expect(first.code).toBe(0);
+    expect(first.out).toMatchObject({
+      suppressionsAdded: 3,
+      stopsWithUnreadableTime: 2,
+      possibleStopsNotApplied: 0,
+    });
+    expect(await emails()).toEqual([at('cy.reed'), at('eve.reed')]);
+    const noted = await database.query(
+      `select s.reason, r.occurred_at = f.recorded_at as dated_when_loaded
+       from suppression_entries s
+       join contact_reports r on r.address_normalized = s.value
+       join supplied_files f on f.source_document_id = r.source_document_id
+       where s.value = $1`,
+      [at('ada.reed')],
+    );
+    expect(noted.rows).toEqual([
+      { reason: expect.stringContaining('could not be read'), dated_when_loaded: true },
+    ]);
+    const before = await everything();
+    await command(readable);
+    expect(await everything()).toEqual(before);
+
+    const unclear = await command(
+      report(
+        `${at('cy.reed')},2026-12-10,unsubscribed`,
+        'not an address,2026-12-10,opted_out',
+        `${at('eve.reed')},2026-12-10,`,
+      ),
+    );
+    expect(unclear.code).toBe(1);
+    expect(unclear.out).toMatchObject({
+      possibleStopsNotApplied: 3,
+      rejectedByReason: {
+        kind_not_known_on_a_stop_request: 2,
+        address_not_usable_on_a_stop_request: 1,
+      },
+    });
+    expect(
+      await database.count('supplied_files', `kind = 'contact_report' and completed_at is null`),
+    ).toBe(1);
+  });
+
+  it('sets a row aside when the address now belongs to another name', async () => {
+    const email = at('jsmith');
+    await load(csv('a.csv', [person('John', 'Smith', { email })]));
+    const loaded = await load(
+      csv('b.csv', [
+        person('Jane', 'Smith', { email, title: 'Superintendent', result: 'catch_all' }),
+      ]),
+      later,
+    );
+    expect(loaded.quarantinedByReason).toEqual({ published_name_differs_from_stored: 1 });
+    const held = await database.query(
+      `select p.full_name_published as name, emp.title_published as title, ea.validation_status
+       from people p join employment_assignments emp on emp.person_id = p.id
+       join email_addresses ea on ea.person_id = p.id`,
+    );
+    expect(held.rows).toEqual([
+      { name: 'John Smith', title: 'Math Teacher', validation_status: 'accept_all' },
+    ]);
+    const same = await load(csv('c.csv', [person('JOHN', 'Smith', { email, title: 'Aide' })]), {
+      artifactId: 'file-3',
+      verifiedOn: '2026-12-22',
+    });
+    expect(same).toMatchObject({ quarantined: 0, assignmentsChanged: 1 });
+  });
+
+  it('never merges employers on one mail domain without a yes, in one file or several', async () => {
+    const on = (local: string): string => `${local}@esc.example.org`;
+    const alpha = person('Ada', 'Reed', { organization: 'Alpha District', email: on('ada') });
+    const beta = person('Bo', 'Lee', { organization: 'Beta District', email: on('bo') });
+    const gamma = person('Cy', 'Fox', {
+      organization: 'Gamma College',
+      vertical: 'Higher Ed',
+      email: on('cy'),
+    });
+    const employers = async () =>
+      (await exported()).map((row) => `${row[0] ?? ''} ${row[4] ?? ''}`).sort();
+
+    await load(csv('a.csv', [alpha]));
+    const file = csv('b.csv', [beta, gamma]);
+    for (const apply of [false, true]) {
+      const asked = await load(file, { ...later, apply });
+      expect(asked.organizations.matchedUnderAnotherName).toEqual([
+        { stateCode: 'TX', fileName: 'Beta District', storedName: 'Alpha District' },
+      ]);
+      expect(asked.rejects).toEqual([
+        { row: 1, reason: 'organization_matched_under_another_name' },
+      ]);
+    }
+    expect(await employers()).toEqual([`${on('ada')} Alpha District`, `${on('cy')} Gamma College`]);
+    await load(file, { ...later, nameMatches: 'keep_apart' });
+    const apart = [
+      `${on('ada')} Alpha District`,
+      `${on('bo')} Beta District`,
+      `${on('cy')} Gamma College`,
+    ];
+    expect(await employers()).toEqual(apart);
+
+    await database.close();
+    database = await TestDatabase.create({ sectors: [educationSectorPack] });
+    await new ExportPurposeRepository(database).approve({
+      code: 'test_outreach',
+      description: 'made up purpose for tests',
+      owner: 'tests',
+      approvedBy: 'tests',
+    });
+    await load(csv('c.csv', [alpha, beta, gamma]));
+    expect(await employers()).toEqual(apart);
+  });
+
+  it('uses the stored employer when the operator accepts the matches', async () => {
+    await load(csv('a.csv', [person('Ada', 'Reed')]));
+    const renamed = { organization: 'Maple Valley ISD', title: 'Principal' };
+    const file = csv('b.csv', [person('Ada', 'Reed', renamed), person('Bo', 'Lee', renamed)]);
+    const args = ['import', file, '--artifact-id', 'b', '--verified-on', '2026-12-20'];
+    const waiting = await run(...args, '--by', 'op', '--apply');
+    expect(waiting.out).toMatchObject({ quarantined: 2, people: { created: 0 } });
+    const accepted = await run(...args, '--by', 'op', '--apply', '--accept-name-matches');
+    expect(accepted.out).toMatchObject({
+      quarantined: 0,
+      people: { created: 1, alreadyHeld: 1 },
+      assignmentsChanged: 1,
+    });
+    expect(await database.count('organizations')).toBe(1);
+    expect(await database.count('employment_assignments', `title_published = 'Principal'`)).toBe(2);
+    await expect(
+      run(...args, '--by', 'op', '--accept-name-matches', '--keep-name-matches-apart'),
+    ).rejects.toThrow(/either/);
+  });
+
+  it('exports somebody who changed employer once, for the job seen most recently', async () => {
+    const on = (local: string): string => `${local}@shared.example.org`;
+    const movers = Array.from({ length: 8 }, (_value, index) => `M${index}`);
+    await load(
+      csv('a.csv', [
+        ...movers.map((first) =>
+          person(first, 'Reed', { organization: 'Alpha', email: on(first) }),
+        ),
+        person('Bo', 'Lee', { organization: 'Beta', email: on('bo') }),
+      ]),
+    );
+    await load(
+      csv('b.csv', [
+        ...movers.map((first) =>
+          person(first, 'Reed', { organization: 'Beta', title: 'Principal', email: on(first) }),
+        ),
+        person('Cy', 'Fox', { organization: 'Alpha', email: on('cy') }),
+      ]),
+      later,
+    );
+    const moved = (await exported()).filter((row) => row[2] === 'Reed');
+    expect(moved).toHaveLength(movers.length);
+    for (const row of moved) expect(row.slice(3, 5)).toEqual(['Principal', 'Beta']);
+  });
+
+  it.each([
+    [
+      'opted out',
+      (address: string) =>
+        new ComplianceRepository(database).addSuppression({
+          scope: 'email',
+          value: address,
+          reason: 'asked just now',
+          source: 'opt_out_request',
+          createdBy: 'operator',
+        }),
+    ],
+    [
+      'was found invalid',
+      (address: string) =>
+        load(
+          csv('b.csv', [
+            person((address.split('.')[0] ?? '').toUpperCase(), 'Reed', { result: 'invalid' }),
+          ]),
+          later,
+        ),
+    ],
+  ])(
+    'does not keep a file when somebody on an earlier page %s while it was written',
+    async (_name, stop) => {
+      await load(
+        csv(
+          'a.csv',
+          Array.from({ length: 6 }, (_value, index) => person(`P${index}`, 'Reed')),
+        ),
+      );
+      let stopped = false;
+      const calls: string[] = [];
+      const attempt = new SendableExportRepository(database, undefined, 2).stream(
+        { stateCode: 'TX', purpose: 'test_outreach', requestedBy: 'operator' },
+        async (chunk) => {
+          if (stopped || !chunk.includes('@')) return;
+          stopped = true;
+          await stop(chunk.split(',')[0] ?? '');
+        },
+        {
+          close: () => Promise.resolve(void calls.push('close')),
+          publish: () => Promise.resolve(void calls.push('publish')),
+        },
+      );
+      await expect(attempt).rejects.toThrow(/1 of the addresses written may no longer/);
+      expect(calls).toEqual(['close']);
+      expect((await database.query('select status from exports')).rows).toEqual([
+        { status: 'failed' },
+      ]);
+
+      expect(await exported()).toHaveLength(5);
+      const proof = await database.query(
+        `select bool_and(suppression_checked_at > created_at) as checked from exports
+         where status = 'completed'`,
+      );
+      expect(proof.rows).toEqual([{ checked: true }]);
+    },
+  );
+
+  it.each([
+    ['names an office', { role: 'true' }, 'office_address_held_by_a_person'],
+    ['has no page', { source_url: '' }, 'source_page_missing_or_not_a_web_address'],
+  ])('keeps a newer result from a row that %s', async (_name, over, reason) => {
+    await load(csv('a.csv', [person('Ada', 'Reed'), person('Ben', 'Stone')]));
+    const loaded = await load(
+      csv('b.csv', [person('Ada', 'Reed', { result: 'invalid', ...over })]),
+      later,
+    );
+    expect(loaded.rejects).toEqual([{ row: 1, reason }]);
+    expect(loaded.validationResultsAdded).toBe(1);
+    expect(await emails()).toEqual([at('ben.stone')]);
+    const history = await database.query(
+      `select r.status, r.provider_request_id from email_validation_results r
+       join email_addresses ea on ea.id = r.email_address_id
+       where ea.address_normalized = $1 order by r.validated_at`,
+      [at('ada.reed')],
+    );
+    expect(history.rows).toEqual([
+      { status: 'valid', provider_request_id: 'file-1' },
+      { status: 'invalid', provider_request_id: 'file-2' },
+    ]);
+  });
+
+  it.each([1, 1_000])(
+    'takes the least sendable result when one file disagrees with itself, %i rows at a time',
+    async (batchSize) => {
+      await load(
+        csv('a.csv', [
+          person('Ada', 'Reed', { result: 'ok' }),
+          person('Ada', 'Reed', { result: 'invalid' }),
+          person('Ben', 'Stone', { result: 'invalid', source_url: '' }),
+          person('Ben', 'Stone', { result: 'ok' }),
+          person('Cy', 'Vale'),
+        ]),
+        { batchSize },
+      );
+      expect(await emails()).toEqual([at('cy.vale')]);
+      expect(await database.count('email_validation_results')).toBe(3);
+    },
+  );
+
+  it('takes both addresses of one person in one file, with one phone and two titles', async () => {
+    await load(csv('z.csv', [person('Zed', 'Zane')]), { artifactId: 'file-0' });
+    const personId = await collected([at('ada.reed'), at('areed')]);
+    const phone = '555-010-0001';
+    const loaded = await load(
+      csv('a.csv', [
+        person('Ada', 'Reed', { phone, title: 'Coach' }),
+        person('Ada', 'Reed', { phone, title: 'Principal', email: at('areed') }),
+      ]),
+    );
+    expect(loaded).toMatchObject({ quarantined: 0, phonesAdded: 1 });
+    const jobs = await database.query(
+      'select title_published from employment_assignments where person_id = $1',
+      [personId],
+    );
+    expect(jobs.rows).toEqual([{ title_published: 'Principal' }]);
+  });
+
+  it('puts an ended job back in force when a newer file says it again', async () => {
+    await load(csv('z.csv', [person('Zed', 'Zane')]), { artifactId: 'file-0' });
+    const job = (
+      await database.query<{ unit: string; title: string }>(
+        `select organizational_unit_id as unit, title_normalized as title
+         from employment_assignments`,
+      )
+    ).rows[0];
+    const personId = await collected([at('ada.reed')], {
+      titlePublished: 'Math Teacher',
+      titleNormalized: job?.title ?? '',
+      organizationalUnitId: job?.unit ?? null,
+      assignmentStatus: 'historical',
+    });
+    const jobs = async () =>
+      (
+        await database.query(
+          `select assignment_status as status, title_published as title
+           from employment_assignments where person_id = $1`,
+          [personId],
+        )
+      ).rows;
+    await load(csv('o.csv', [person('Ada', 'Reed')]), {
+      artifactId: 'older',
+      verifiedOn: '2026-05-01',
+    });
+    expect(await jobs()).toEqual([{ status: 'historical', title: 'Math Teacher' }]);
+    await load(csv('a.csv', [person('Ada', 'Reed')]));
+    expect(await jobs()).toEqual([{ status: 'active', title: 'Math Teacher' }]);
+  });
+
+  it('sets aside a value the database cannot hold and stores the rest', async () => {
+    const loaded = await load(
+      csv('a.csv', [
+        person('Ada', 'Reed', { title: 'Math\u0000 Teacher' }),
+        person('Ben', 'Stone', {
+          source_url: `https://maple.example.org/${'a1b2c3d4e5'.repeat(900)}`,
+        }),
+        person('Cy', 'Vale', { unit: 'x'.repeat(1_001) }),
+        person('Di', 'West', {
+          organization: `District ${'y'.repeat(980)}`,
+          email: 'di@long.example.org',
+          source_url: `https://maple.example.org/${Array.from({ length: 1_950 }, (_v, i) => ((i * 7919) % 36).toString(36)).join('')}`,
+        }),
+        person('Eve', 'Hart'),
+      ]),
+    );
+    expect(loaded.rejects).toEqual([
+      { row: 1, reason: 'value_cannot_be_stored' },
+      { row: 2, reason: 'value_too_long' },
+      { row: 3, reason: 'value_too_long' },
+    ]);
+    expect(loaded.people.created).toBe(2);
+  });
+
+  it('names the rows of a batch that could not be written', async () => {
+    const failing: SqlClient = {
+      query: (text, params) =>
+        text.includes('insert into people') && JSON.stringify(params).includes('P3')
+          ? Promise.reject(new Error('no room'))
+          : database.query(text, params),
+    };
+    await expect(
+      importContactFile(
+        failing,
+        settings,
+        {
+          filePath: csv(
+            'a.csv',
+            Array.from({ length: 6 }, (_value, index) => person(`P${index}`, 'Reed')),
+          ),
+          artifactId: 'file-1',
+          verifiedOn: '2026-12-01',
+          apply: true,
+          recordedBy: 'operator',
+          batchSize: 3,
+        },
+        fixedClock(NOW),
+      ),
+    ).rejects.toThrow('nothing was stored from rows 4 to 6: no room');
+    expect(await database.count('people')).toBe(3);
+  });
+
+  it('writes thousands of stops in a few short transactions and keeps the audit chain', async () => {
+    await load(csv('a.csv', [person('Ada', 'Reed')]));
+    const transactions: string[][] = [];
+    const counted: SqlClient = {
+      query: (text, params) => database.query(text, params),
+      transaction: (work) =>
+        database.transaction((tx) => {
+          const statements: string[] = [];
+          transactions.push(statements);
+          return work({
+            query: (text, params) => {
+              statements.push(text);
+              return tx.query(text, params);
+            },
+          });
+        }),
+    };
+    const file = report(
+      ...Array.from({ length: 1_200 }, (_value, index) => `${at(`b${index}`)},2026-12-10,bounced`),
+      ...Array.from({ length: 600 }, (_value, index) => `${at(`c${index}`)},2026-12-10,complained`),
+      `${at('ada.reed')},2026-12-10,complained`,
+    );
+    const loaded = await loadReport(file, counted);
+    expect(loaded).toMatchObject({ suppressionsAdded: 1_801, complaintsToReview: 600 });
+    expect(Math.max(...transactions.map((statements) => statements.length))).toBeLessThan(12);
+    expect(transactions.length).toBeLessThan(10);
+    // The lock every other audit write waits for is taken by the last statement.
+    for (const statements of transactions)
+      expect(
+        statements.slice(0, -1).some((statement) => statement.includes('audit_event_append')),
+      ).toBe(false);
+    const compliance = new ComplianceRepository(database);
+    expect(await compliance.verifyAuditChain()).toEqual({ valid: true, brokenAtId: null });
+    expect(await database.count('audit_events', `action = 'suppression.added'`)).toBe(1_802);
+    const before = await everything();
+    expect(await loadReport(file, counted)).toMatchObject({
+      alreadyKnown: 1_801,
+      suppressionsAdded: 0,
+    });
+    expect(await everything()).toEqual(before);
+  });
+
+  it('resolves complaints one at a time when the batch fails, and retries what is left', async () => {
+    await load(csv('a.csv', [person('Ada', 'Reed'), person('Ben', 'Stone')]));
+    let broken = true;
+    const failing: SqlClient = {
+      query: (text, params) => database.query(text, params),
+      transaction: (work) =>
+        database.transaction((tx) =>
+          work({
+            query: (text, params) => {
+              const isBen = JSON.stringify(params ?? []).includes(at('ben.stone'));
+              if (broken && text.includes('insert into suppression_entries') && isBen)
+                return Promise.reject(new Error('no room'));
+              return tx.query(text, params);
+            },
+          }),
+        ),
+    };
+    const file = report(
+      `${at('ada.reed')},2026-12-10,complained`,
+      `${at('ben.stone')},2026-12-10,complained`,
+    );
+    expect(await loadReport(file, failing)).toMatchObject({
+      recorded: { complained: 1 },
+      failedComplaints: 1,
+    });
+    expect(await emails()).toEqual([at('ben.stone')]);
+    broken = false;
+    expect(await loadReport(file, failing)).toMatchObject({
+      recorded: { complained: 1 },
+      failedComplaints: 0,
+    });
+    expect(await emails()).toEqual([]);
+  });
+
+  it('reaches an imported employer by its state and, until somebody links one, not by county', async () => {
+    await load(csv('a.csv', [person('Ada', 'Reed')]));
+    const area = async (type: string, parent: string | null): Promise<string> =>
+      (
+        await database.query<{ id: string }>(
+          `insert into geographic_areas (
+             area_type_code, name, name_normalized, parent_area_id, state_code
+           ) values ($1, 'Maple', 'maple', $2, 'TX') returning id`,
+          [type, parent],
+        )
+      ).rows[0]?.id as string;
+    const state = await area('state', null);
+    const county = await area('county', state);
+    const suppress = (geographicAreaId: string) =>
+      new ComplianceRepository(database).addSuppression({
+        scope: 'geographic_area',
+        value: geographicAreaId,
+        geographicAreaId,
+        reason: 'asked',
+        source: 'opt_out_request',
+        createdBy: 'operator',
+      });
+    await suppress(county);
+    expect(await emails()).toEqual([at('ada.reed')]);
+    await database.query('update organization_locations set geographic_area_id = $1', [county]);
+    expect(await emails()).toEqual([]);
+    await database.query('update organization_locations set geographic_area_id = null');
+    await suppress(state);
+    expect(await emails()).toEqual([]);
+  });
+
+  it('cites for each title and unit the file that gave it', async () => {
+    await load(csv('a.csv', [person('Ada', 'Reed'), person('Ben', 'Stone')]));
+    await load(
+      csv('b.csv', [
+        person('Ada', 'Reed', { title: '', unit: 'South Building' }),
+        person('Ben', 'Stone', { title: 'Principal', unit: '' }),
+      ]),
+      later,
+    );
+    const cited = await database.query(
+      `select p.first_name, emp.title_published as title, title_file.artifact_id as title_from,
+              unit.name as unit, unit_file.artifact_id as unit_from
+       from people p
+       join employment_assignments emp on emp.person_id = p.id
+       join organizational_units unit on unit.id = emp.organizational_unit_id
+       join supplied_files title_file on title_file.source_document_id = emp.source_document_id
+       join source_observations seen on seen.entity_type = 'employment_assignment'
+         and seen.entity_id = emp.id and seen.field = 'organizational_unit'
+         and seen.value_normalized = unit.name
+       join supplied_files unit_file
+         on unit_file.source_document_version_id = seen.source_document_version_id
+       order by 1`,
+    );
+    expect(cited.rows).toEqual([
+      {
+        first_name: 'Ada',
+        title: 'Math Teacher',
+        title_from: 'file-1',
+        unit: 'South Building',
+        unit_from: 'file-2',
+      },
+      {
+        first_name: 'Ben',
+        title: 'Principal',
+        title_from: 'file-2',
+        unit: 'North Building',
+        unit_from: 'file-1',
+      },
+    ]);
   });
 });

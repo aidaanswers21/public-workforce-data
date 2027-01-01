@@ -21,6 +21,7 @@ import type {
 } from '@public-workforce/shared-types';
 import type { SqlClient } from '../client.js';
 import { ComplianceRepository } from './compliance.js';
+import { sendabilityRankSql } from './email-validation.js';
 import { ExportPurposeRepository } from './export-purposes.js';
 import {
   SUPPRESSED_SUBTREES_CTE,
@@ -56,6 +57,26 @@ export interface SendableExportResult {
   pages: number;
 }
 
+/** The file being written, for a caller that has one to move into place. */
+export interface SendableExportFile {
+  /** Everything handed to `write` is stored once this resolves. */
+  close: () => Promise<void>;
+  /** Called after the last check has passed, and only then. */
+  publish: () => Promise<void>;
+}
+
+/**
+ * The newest check of one address over every row that holds it.
+ *
+ * Results are stored per employer, but there is one mailbox. Reads from `other`
+ * and its `result`. A row nobody has checked says nothing.
+ */
+const NEWEST_STATUS = `(array_agg(
+    other.validation_status
+    order by result.validated_at desc nulls last,
+             ${sendabilityRankSql('other.validation_status')} desc
+  ) filter (where result.id is not null or other.validation_status <> 'unvalidated'))[1]`;
+
 /** Where the last page ended. Contact times stay text so no precision is lost. */
 type Cursor =
   | { phase: 'never_contacted'; emailAddressId: Uuid }
@@ -77,7 +98,9 @@ interface PageRow extends Omit<SendablePersonRow, 'organizationAncestorIds' | 'g
  * Suppression runs twice, as on every export: the SQL page applies the same
  * filter text as `QueryRepository`, and every row is checked again in memory
  * against opt-outs read after the page was. Both are needed before a row is
- * written. Nothing here sends anything.
+ * written. When the last page is done every address written is checked once
+ * more, because an opt-out can arrive after its page. Nothing here sends
+ * anything.
  */
 export class SendableExportRepository {
   private readonly compliance: ComplianceRepository;
@@ -93,6 +116,7 @@ export class SendableExportRepository {
   async stream(
     input: SendableExportInput,
     write: (chunk: string) => Promise<void>,
+    file?: SendableExportFile,
   ): Promise<SendableExportResult> {
     const stateCode = input.stateCode.trim().toUpperCase();
     if (!/^[A-Z]{2}$/.test(stateCode)) throw new Error('a two letter state code is required');
@@ -133,7 +157,9 @@ export class SendableExportRepository {
 
     try {
       const result = await this.writePages(exportId, { ...input, stateCode, statuses }, write);
-      const checkedAt = nowTimestamp(this.clock);
+      await file?.close();
+      const checkedAt = await this.assertStillSendable(exportId, stateCode, input.purpose);
+      await file?.publish();
       await this.client.query(
         `update exports set status = 'completed', row_count = $2, suppressed_count = $3,
                 checksum = $4, suppression_checked_at = $5, completed_at = $5
@@ -254,6 +280,108 @@ export class SendableExportRepository {
   }
 
   /**
+   * Check every address in the file again, and refuse the file if one fails.
+   *
+   * Returns the time of the check. That is the later of the two clocks, so an
+   * opt-out dated by the database is never in the future here.
+   */
+  private async assertStillSendable(
+    exportId: Uuid,
+    stateCode: string,
+    purpose: string,
+  ): Promise<Timestamp> {
+    const clock = await this.client.query<{ at: Timestamp }>(
+      'select greatest($1::timestamptz, clock_timestamp())::text as at',
+      [nowTimestamp(this.clock)],
+    );
+    const at = clock.rows[0]?.at;
+    if (at === undefined) throw new Error('the database returned no time');
+    const result = await this.client.query<{ failed: number }>(
+      `with recursive ${SUPPRESSED_SUBTREES_CTE},
+       in_file as materialized (
+         select written.address_normalized, ea.domain, ea.person_id,
+                ea.employment_assignment_id, ea.source_document_id
+         from export_addresses written
+         left join email_addresses ea on ea.id = written.email_address_id
+         where written.export_id = $3
+       ),
+       suppressed_mailboxes as materialized (
+         select other.address_normalized
+         from active_suppressions held
+         join email_addresses other on other.person_id = held.person_id
+         where held.scope = 'person'
+       ),
+       judged as materialized (
+         select other.address_normalized, ${NEWEST_STATUS} as status,
+                bool_or(other.classification = 'general_inbox') as is_office
+         from in_file
+         join email_addresses other on other.address_normalized = in_file.address_normalized
+         left join email_validation_results result on result.id = other.latest_validation_result_id
+         group by other.address_normalized
+       ),
+       employer as materialized (
+         select place.organization_id,
+                (array_agg(place.geographic_area_id order by place.is_primary desc, place.id))[1]
+                  as geographic_area_id
+         from organization_locations place
+         where place.organization_id in (
+           select emp.organization_id from in_file
+           join employment_assignments emp on emp.id = in_file.employment_assignment_id
+         )
+         group by place.organization_id
+       ),
+       still_sendable as materialized (
+         select in_file.address_normalized
+         from in_file
+         join judged on judged.address_normalized = in_file.address_normalized
+         join people p on p.id = in_file.person_id
+         join employment_assignments emp on emp.id = in_file.employment_assignment_id
+         join organizations org on org.id = emp.organization_id
+         left join organization_locations duty on duty.id = emp.duty_location_id
+         left join employer on employer.organization_id = emp.organization_id
+         left join email_domain_verdicts verdict
+           on verdict.domain = in_file.domain and verdict.verdict = 'verification_blocked'
+          and verdict.revoked_at is null
+         cross join lateral (
+           select coalesce(duty.geographic_area_id, employer.geographic_area_id)
+                    as geographic_area_id
+         ) loc
+         where not judged.is_office
+           and (judged.status = 'valid'
+                or (verdict.id is not null and judged.status::text = any($4::text[])))
+           and ${SUPPRESSION_FILTER}
+           and ${addressSuppressionFilter('in_file.address_normalized', 'in_file.domain')}
+           and in_file.address_normalized not in (
+             select address_normalized from suppressed_mailboxes
+           )
+           and not exists (
+             select 1 from group_suppressions held
+             where held.scope = 'source' and held.source_document_id = in_file.source_document_id
+           )
+           and not exists (
+             select 1 from suppressed_geographic_areas area
+             where area.geographic_area_id = any($5::uuid[])
+           )
+       )
+       select count(*)::int as failed from in_file
+       where address_normalized not in (select address_normalized from still_sendable)`,
+      [
+        at,
+        purpose,
+        exportId,
+        [...INCONCLUSIVE_VALIDATION_STATUSES],
+        await this.stateAreaIds(stateCode),
+      ],
+    );
+    const failed = Number(result.rows[0]?.failed ?? 0);
+    if (failed > 0)
+      throw new Error(
+        `${failed} of the addresses written may no longer be contacted, so the file was not kept; run the export again`,
+      );
+    return at;
+  }
+
+  /**
    * The next addresses to look at, in order, and where to continue.
    *
    * Each half walks one index and looks at nothing else. Everything that needs
@@ -322,6 +450,10 @@ export class SendableExportRepository {
   /**
    * Those of the candidates that are sendable and that SQL suppression passes.
    *
+   * An address held at several employers counts once, for the job it was seen
+   * in most recently, wherever that is. Its older jobs are not offered in any
+   * state.
+   *
    * A person's state is where they work when that is recorded. Otherwise it is
    * their employer's, but only when every location the employer has is in one
    * state: nothing here guesses which office somebody sits in.
@@ -341,7 +473,7 @@ export class SendableExportRepository {
        candidate as materialized (
          select wanted.place, ea.id as email_address_id, ea.person_id, emp.id as assignment_id,
                 ea.address, ea.address_normalized, ea.domain, ea.classification,
-                ea.validation_status, ea.source_document_id as email_source_document_id,
+                mailbox.status as validation_status, ea.source_document_id as email_source_document_id,
                 p.first_name, p.last_name,
                 emp.title_published, emp.organization_id, emp.organizational_unit_id,
                 emp.source_document_id as assignment_source_document_id,
@@ -349,17 +481,39 @@ export class SendableExportRepository {
                 verdict.id is not null as domain_blocks_verification,
                 loc.geographic_area_id, loc.state_code, rollup.last_contacted_at
          from unnest($3::uuid[]) with ordinality as wanted(id, place)
-         join email_addresses ea on ea.id = wanted.id
+         -- limit 1 keeps these a lookup per candidate. Without it a planner can
+         -- prefer reading every address or assignment there is, once per page.
+         join lateral (
+           select * from email_addresses held where held.id = wanted.id limit 1
+         ) ea on true
          join people p on p.id = ea.person_id and p.status = 'active'
-         -- limit 1 keeps this a lookup per candidate. Without it a planner can
-         -- prefer reading every assignment there is, once per page.
          join lateral (
            select * from employment_assignments held
            where held.id = ea.employment_assignment_id limit 1
          ) emp on emp.person_id = p.id and emp.assignment_status = 'active'
          join organizations org on org.id = emp.organization_id and org.status = 'active'
-         left join address_contact_rollups rollup
-           on rollup.address_normalized = ea.address_normalized
+         cross join lateral (
+           select ${NEWEST_STATUS} as status,
+                  (array_agg(
+                     other.id order by other.last_seen_at desc, job.last_seen_at desc,
+                                       other.first_seen_at desc, other.id desc
+                   ) filter (where other.status = 'active' and employer.id is not null))[1]
+                    as current_id
+           from email_addresses other
+           left join email_validation_results result
+             on result.id = other.latest_validation_result_id
+           left join people holder on holder.id = other.person_id and holder.status = 'active'
+           left join employment_assignments job
+             on job.id = other.employment_assignment_id and job.person_id = holder.id
+            and job.assignment_status = 'active'
+           left join organizations employer
+             on employer.id = job.organization_id and employer.status = 'active'
+           where other.address_normalized = ea.address_normalized
+         ) mailbox
+         left join lateral (
+           select * from address_contact_rollups contacted
+           where contacted.address_normalized = ea.address_normalized limit 1
+         ) rollup on true
          left join email_domain_verdicts verdict
            on verdict.domain = ea.domain and verdict.verdict = 'verification_blocked'
           and verdict.revoked_at is null
@@ -382,15 +536,16 @@ export class SendableExportRepository {
          ) loc
          where ea.status = 'active'
            and ea.classification in ('published', 'decoded_published')
-           and ((ea.validation_status = 'valid' and $4::boolean)
-                or (verdict.id is not null and ea.validation_status::text = any($5::text[])))
+           and mailbox.current_id = ea.id
+           and ((mailbox.status = 'valid' and $4::boolean)
+                or (verdict.id is not null and mailbox.status::text = any($5::text[])))
            and loc.state_code = $6
            and ($7::uuid is null or emp.organization_id = $7::uuid)
            and (rollup.address_normalized is null) = $8::boolean
            and ${SUPPRESSION_FILTER}
            and ${addressSuppressionFilter('ea.address_normalized', 'ea.domain')}
            and not exists (
-             select 1 from active_suppressions held
+             select 1 from group_suppressions held
              where held.scope = 'source' and held.source_document_id = ea.source_document_id
            )
        )

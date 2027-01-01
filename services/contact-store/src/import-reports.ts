@@ -13,6 +13,9 @@ import { CONTACT_REPORT_KINDS, type ContactReportKind } from '@public-workforce/
 import { parseDelimitedObjects } from './delimited.js';
 
 const BATCH_SIZE = 2_000;
+/** Smaller, because every other audit write waits while a batch of stops commits. */
+const STOP_BATCH_SIZE = 500;
+const STOP_SUFFIX = '_on_a_stop_request';
 const COLUMNS = ['address', 'timestamp', 'kind'] as const;
 
 export interface ContactReportInput {
@@ -35,6 +38,10 @@ export interface ContactReportSummary {
   suppressionsAdded: number;
   rejected: number;
   rejectedByReason: Record<string, number>;
+  /** Rows that were, or may have been, a stop and that suppressed nobody. */
+  possibleStopsNotApplied: number;
+  /** Stops applied although their time could not be read. Dated when loaded. */
+  stopsWithUnreadableTime: number;
   /** Complaints whose opt-out could not be written. Loading the file again retries them. */
   failedComplaints: number;
   /** Address suppressed, but nobody or several people hold it. */
@@ -82,6 +89,8 @@ export async function importContactReports(
     suppressionsAdded: 0,
     rejected: 0,
     rejectedByReason: {},
+    possibleStopsNotApplied: 0,
+    stopsWithUnreadableTime: 0,
     failedComplaints: 0,
     complaintsToReview: 0,
   };
@@ -104,20 +113,15 @@ export async function importContactReports(
     if (kind === 'contacted') {
       tally(kind, batch.length, await reports.recordContacted(batch, source));
     } else if (kind === 'complained') {
-      for (const report of batch) {
-        const outcome = await reports.recordComplaint(report, source);
-        if (outcome.failed) {
-          summary.failedComplaints += 1;
-          continue;
-        }
-        tally(kind, 1, outcome);
-        if (outcome.needsReview) summary.complaintsToReview += 1;
-      }
+      const outcome = await reports.recordComplaints(batch, source);
+      tally(kind, batch.length - outcome.failed, outcome);
+      summary.failedComplaints += outcome.failed;
+      summary.complaintsToReview += outcome.needsReview;
     } else {
       tally(
         kind,
         batch.length,
-        await reports.recordStop(
+        await reports.recordStops(
           batch.map((report) => ({ ...report, kind })),
           source,
         ),
@@ -127,55 +131,72 @@ export async function importContactReports(
 
   for await (const values of isNdjson ? readNdjson(input.filePath) : readCsv(input.filePath)) {
     summary.rows += 1;
-    const outcome = readReport(values, now);
+    const outcome = readReport(values, now, file.recordedAt);
     if ('reason' in outcome) {
       summary.rejected += 1;
       summary.rejectedByReason[outcome.reason] =
         (summary.rejectedByReason[outcome.reason] ?? 0) + 1;
+      if (outcome.reason.endsWith(STOP_SUFFIX)) summary.possibleStopsNotApplied += 1;
       await input.onReject?.({ row: summary.rows, reason: outcome.reason });
       continue;
     }
+    if (outcome.timeUnreadable === true) summary.stopsWithUnreadableTime += 1;
     waiting[outcome.kind].push(outcome);
-    if (waiting[outcome.kind].length >= BATCH_SIZE) await flush(outcome.kind);
+    const size = outcome.kind === 'contacted' ? BATCH_SIZE : STOP_BATCH_SIZE;
+    if (waiting[outcome.kind].length >= size) await flush(outcome.kind);
   }
   for (const kind of CONTACT_REPORT_KINDS) await flush(kind);
 
-  if (summary.failedComplaints === 0)
+  // A file is only finished when every stop in it was honoured.
+  if (summary.failedComplaints === 0 && summary.possibleStopsNotApplied === 0)
     await new SuppliedFileRepository(client, clock).complete(file.id, {
       rows: summary.rows,
       recorded: summary.recorded,
       rejected: summary.rejected,
       rejectedByReason: summary.rejectedByReason,
+      stopsWithUnreadableTime: summary.stopsWithUnreadableTime,
     });
   return summary;
 }
 
+/**
+ * One row, or why it was not used.
+ *
+ * A row that is a stop, or that may be one because its kind is not known, is
+ * never set aside without saying so in the reason.
+ */
 function readReport(
   values: Readonly<Record<string, unknown>> | null,
   now: Date,
+  loadedAt: string,
 ): ContactReport | { reason: string } {
-  if (values === null) return { reason: 'line_not_readable' };
+  if (values === null) return { reason: `line_not_readable${STOP_SUFFIX}` };
   const text = (column: (typeof COLUMNS)[number]): string => {
     const value = values[column];
     return typeof value === 'string' ? value.trim() : '';
   };
-  const addressNormalized = text('address').toLowerCase();
-  if (!isSyntacticallyValidEmail(addressNormalized)) return { reason: 'address_not_usable' };
   const kind = CONTACT_REPORT_KINDS.find((known) => known === text('kind').toLowerCase());
-  if (kind === undefined) return { reason: 'kind_not_known' };
+  if (kind === undefined) return { reason: `kind_not_known${STOP_SUFFIX}` };
+  const isStop = kind !== 'contacted';
+  const addressNormalized = readAddress(text('address'));
+  if (!isSyntacticallyValidEmail(addressNormalized))
+    return { reason: `address_not_usable${isStop ? STOP_SUFFIX : ''}` };
   const occurredAt = readTimestamp(text('timestamp'));
-  // A stop has to be honoured even when its date is wrong, and the opt-out
-  // takes effect from now whatever the date. A contact in the future would
-  // put the address at the back of the line for no reason.
-  if (occurredAt === null) return { reason: `timestamp_not_usable${stopSuffix(kind)}` };
+  if (occurredAt === null)
+    // Dated by the file's first load, so loading it again is the same event.
+    return isStop
+      ? { addressNormalized, kind, occurredAt: loadedAt, timeUnreadable: true }
+      : { reason: 'timestamp_not_usable' };
+  // A stop takes effect from now whatever its date. A contact in the future
+  // would put the address at the back of the line for no reason.
   if (kind === 'contacted' && occurredAt.getTime() > now.getTime())
     return { reason: 'contacted_in_the_future' };
   return { addressNormalized, kind, occurredAt: occurredAt.toISOString() };
 }
 
-/** Makes an opt-out that could not be read stand out in the summary. */
-function stopSuffix(kind: ContactReportKind): string {
-  return kind === 'contacted' ? '' : '_on_a_stop_request';
+/** `Name <address>` is how mail programs write an address. */
+function readAddress(value: string): string {
+  return (/<([^<>]*)>$/.exec(value)?.[1] ?? value).trim().toLowerCase();
 }
 
 /** A date alone means midnight UTC. A time has to say which zone it is in. */

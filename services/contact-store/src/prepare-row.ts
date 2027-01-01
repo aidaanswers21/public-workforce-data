@@ -61,8 +61,11 @@ export interface PreparedAddress {
   domain: string;
   classification: EmailClassification;
   status: EmailValidationStatus;
-  raw: { quality: string | null; free: boolean; role: boolean };
+  raw: { quality: string | null; free: boolean | null; role: boolean | null };
 }
+
+/** What a file says about a mailbox, which counts even when its row does not. */
+export type AddressCheck = Pick<PreparedAddress, 'normalized' | 'domain' | 'status' | 'raw'>;
 
 export interface PreparedRow {
   rowNumber: number;
@@ -90,7 +93,7 @@ export interface PreparedRow {
 export type RowOutcome =
   | { outcome: 'prepared'; row: PreparedRow }
   | { outcome: 'skipped_without_email' }
-  | { outcome: 'rejected'; reason: string };
+  | { outcome: 'rejected'; reason: string; check: AddressCheck | null };
 
 export interface RowContext {
   labels: ReadonlyMap<string, EmployerLabel>;
@@ -107,6 +110,13 @@ export interface RowContext {
 /** The only name sources that mean somebody read the name on a page. */
 const PUBLISHED_NAME_SOURCES = new Set(['', 'name-split']);
 const OFFICE_NAME_SOURCE = 'department-label';
+
+/**
+ * Longest value stored, in bytes. Names, titles and page addresses are index
+ * keys, and an index entry has to fit in a third of a database page.
+ */
+const MAX_VALUE_BYTES = 1_000;
+const MAX_PAGE_ADDRESS_BYTES = 2_000;
 
 const STATUS_BY_RESULT: ReadonlyMap<string, EmailValidationStatus> = new Map([
   ['ok', 'valid'],
@@ -128,11 +138,26 @@ export function prepareRow(
 ): RowOutcome {
   const value = (column: (typeof CONTACT_FILE_COLUMNS)[number]): string =>
     collapseWhitespace(values[column] ?? '');
-  const reject = (reason: string): RowOutcome => ({ outcome: 'rejected', reason });
-
   const emailPublished = value('email');
   if (emailPublished.length === 0 && !context.includeWithoutEmail)
     return { outcome: 'skipped_without_email' };
+  const free = parseFlag(value('free'));
+  const role = parseFlag(value('role'));
+  const normalized = emailPublished.toLowerCase();
+  const domain = normalized.split('@')[1] ?? '';
+  const status = STATUS_BY_RESULT.get(value('result').toLowerCase());
+  const problem = valueProblem(values);
+  const check: AddressCheck | null =
+    status === undefined || !isSyntacticallyValidEmail(normalized)
+      ? null
+      : {
+          normalized,
+          domain,
+          status,
+          raw: { quality: problem === null ? value('quality') || null : null, free, role },
+        };
+  const reject = (reason: string): RowOutcome => ({ outcome: 'rejected', reason, check });
+  if (problem !== null) return reject(problem);
 
   const stateCode = context.states.get(value('state').toLowerCase());
   if (stateCode === undefined) return reject('state_not_recognized');
@@ -148,8 +173,6 @@ export function prepareRow(
   if (context.policies.evaluate(sourcePageUrl).status === 'prohibited')
     return reject('source_page_prohibited_by_policy');
 
-  const free = parseFlag(value('free'));
-  const role = parseFlag(value('role'));
   if (free === null || role === null) return reject('flag_not_understood');
 
   const dropped: string[] = [];
@@ -187,11 +210,8 @@ export function prepareRow(
 
   let address: PreparedAddress | null = null;
   if (emailPublished.length > 0) {
-    const normalized = emailPublished.toLowerCase();
     if (!isSyntacticallyValidEmail(normalized)) return reject('email_not_an_address');
-    const domain = normalized.split('@')[1] ?? '';
     if (free || isPersonalEmailDomain(domain)) return reject('personal_mail_domain');
-    const status = STATUS_BY_RESULT.get(value('result').toLowerCase());
     if (status === undefined) return reject('verification_result_not_understood');
     const classification = isOffice
       ? 'general_inbox'
@@ -265,6 +285,18 @@ export function prepareRow(
       dropped,
     },
   };
+}
+
+/** Why a row holds something the database cannot, or null. */
+function valueProblem(values: Readonly<Record<string, string>>): string | null {
+  for (const column of CONTACT_FILE_COLUMNS) {
+    const text = values[column] ?? '';
+    if (text.includes('\u0000')) return 'value_cannot_be_stored';
+    const limit = column === 'source_url' ? MAX_PAGE_ADDRESS_BYTES : MAX_VALUE_BYTES;
+    // Four bytes is the longest a character gets, so most values need no count.
+    if (text.length * 4 > limit && Buffer.byteLength(text) > limit) return 'value_too_long';
+  }
+  return null;
 }
 
 /** The file's own split wins. Our parser only adds what the split cannot hold. */

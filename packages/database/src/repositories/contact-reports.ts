@@ -1,12 +1,14 @@
-import { hashObject } from '@public-workforce/core';
+import { hashObject, newUuid } from '@public-workforce/core';
 import type { ContactReportKind, Timestamp, Uuid } from '@public-workforce/shared-types';
 import { runAtomically, type SqlClient } from '../client.js';
-import { ComplianceRepository } from './compliance.js';
+import { ComplianceRepository, type ContactSuppression } from './compliance.js';
 
 export interface ContactReport {
   addressNormalized: string;
   kind: ContactReportKind;
   occurredAt: Timestamp;
+  /** `occurredAt` is then when the report was loaded. */
+  timeUnreadable?: boolean;
 }
 
 export interface ContactReportSource {
@@ -69,81 +71,115 @@ export class ContactReportRepository {
     });
   }
 
-  /** A bounce or an opt-out. Each address is suppressed once per reason. */
-  async recordStop(
+  /** Bounces and opt-outs. Each address is suppressed once per reason. */
+  async recordStops(
     reports: readonly (ContactReport & { kind: 'bounced' | 'opted_out' })[],
     source: ContactReportSource,
   ): Promise<ReportOutcome> {
     if (reports.length === 0) return { recorded: 0, suppressed: 0 };
     return runAtomically(this.client, async (tx) => {
       const fresh = await insertReports(tx, reports, source);
-      const compliance = new ComplianceRepository(tx);
-      let suppressed = 0;
+      if (fresh.length === 0) return { recorded: 0, suppressed: 0 };
+      const undated = new Set(
+        reports.filter((report) => report.timeUnreadable === true).map(stopKey),
+      );
+      const held = await tx.query<{ value: string; source: string }>(
+        `select distinct value, source from suppression_entries
+         where scope = 'email' and value = any($1::text[])
+           and source in ('bounce', 'opt_out_request')
+           and revoked_at is null and expires_at is null and effective_at <= now()`,
+        [fresh.map((report) => report.addressNormalized)],
+      );
+      const known = new Set(held.rows.map((row) => `${row.value}|${row.source}`));
+      const entries: ContactSuppression[] = [];
       for (const report of fresh) {
         const suppressionSource = report.kind === 'bounced' ? 'bounce' : 'opt_out_request';
-        const held = await tx.query(
-          `select 1 from suppression_entries
-           where scope = 'email' and value = $1 and source = $2
-             and revoked_at is null and expires_at is null and effective_at <= now()`,
-          [report.addressNormalized, suppressionSource],
-        );
-        if (held.rows.length > 0) continue;
-        await compliance.addSuppression({
+        const key = `${report.addressNormalized}|${suppressionSource}`;
+        if (known.has(key)) continue;
+        known.add(key);
+        const what =
+          report.kind === 'bounced' ? 'mail to this address bounced' : 'asked not to be contacted';
+        entries.push({
+          id: newUuid(),
           scope: 'email',
           value: report.addressNormalized,
-          reason:
-            report.kind === 'bounced'
-              ? `mail to this address bounced, reported by ${source.reportedBy}`
-              : `asked not to be contacted, reported by ${source.reportedBy}`,
+          personId: null,
+          reason: `${what}, reported by ${source.reportedBy}${undated.has(stopKey(report)) ? `; ${TIME_UNREADABLE}` : ''}`,
           source: suppressionSource,
           createdBy: source.recordedBy,
         });
-        suppressed += 1;
       }
-      return { recorded: fresh.length, suppressed };
+      await new ComplianceRepository(tx).addSuppressions(entries);
+      return { recorded: fresh.length, suppressed: entries.length };
     });
   }
 
   /**
-   * A complaint, through the same intake as every other complaint.
+   * Complaints, through the same intake as every other complaint.
    *
-   * `recordComplaint` commits on its own and reports a failed suppression
-   * instead of throwing, so the report row is only written once the opt-out
-   * exists. Until then, loading the file again retries it.
+   * The intake commits on its own and reports a failed suppression instead of
+   * throwing, so a report row is only written once its opt-out exists. Until
+   * then, loading the file again retries it.
    */
-  async recordComplaint(
-    report: ContactReport,
+  async recordComplaints(
+    reports: readonly ContactReport[],
     source: ContactReportSource,
-  ): Promise<ReportOutcome & { failed: boolean; needsReview: boolean }> {
-    const known = await this.client.query(
-      `select 1 from contact_reports
-       where address_normalized = $1 and kind = 'complained' and occurred_at = $2`,
-      [report.addressNormalized, report.occurredAt],
+  ): Promise<ReportOutcome & { failed: number; needsReview: number }> {
+    const outcome = { recorded: 0, suppressed: 0, failed: 0, needsReview: 0 };
+    if (reports.length === 0) return outcome;
+    const keyOf = (report: Pick<ContactReport, 'addressNormalized' | 'occurredAt'>): string =>
+      `${report.addressNormalized}|${new Date(report.occurredAt).toISOString()}`;
+    const known = await this.client.query<{ address: string; occurred_at: string | Date }>(
+      `select address_normalized as address, occurred_at from contact_reports
+       where kind = 'complained' and address_normalized = any($1::text[])`,
+      [reports.map((report) => report.addressNormalized)],
     );
-    if (known.rows.length > 0)
-      return { recorded: 0, suppressed: 0, failed: false, needsReview: false };
-    const complaint = await this.compliance.recordComplaint({
-      idempotencyKey: `contact-report:${hashObject({
-        address: report.addressNormalized,
-        occurredAt: report.occurredAt,
-      })}`,
-      channel: 'email',
-      contactType: 'email',
-      contactValue: report.addressNormalized,
-      reason: `complaint about contact, reported by ${source.reportedBy}`,
-      receivedAt: report.occurredAt,
-      createdBy: source.recordedBy,
-    });
-    if (complaint.suppressionEntryId === null)
-      return { recorded: 0, suppressed: 0, failed: true, needsReview: true };
-    const fresh = await insertReports(this.client, [report], source);
-    return {
-      recorded: fresh.length,
-      suppressed: 1,
-      failed: false,
-      needsReview: complaint.resolution === 'needs_review',
-    };
+    const seen = new Set(
+      known.rows.map((row) =>
+        keyOf({
+          addressNormalized: row.address,
+          occurredAt: new Date(row.occurred_at).toISOString(),
+        }),
+      ),
+    );
+    const fresh: ContactReport[] = [];
+    for (const report of reports) {
+      if (seen.has(keyOf(report))) continue;
+      seen.add(keyOf(report));
+      fresh.push(report);
+    }
+    const complaints = await this.compliance.recordEmailComplaints(
+      fresh.map((report) => ({
+        idempotencyKey: `contact-report:${hashObject({
+          address: report.addressNormalized,
+          occurredAt: report.occurredAt,
+        })}`,
+        channel: 'email',
+        contactValue: report.addressNormalized,
+        reason: `complaint about contact, reported by ${source.reportedBy}`,
+        ...(report.timeUnreadable === true ? { notes: TIME_UNREADABLE } : {}),
+        receivedAt: report.occurredAt,
+        createdBy: source.recordedBy,
+      })),
+    );
+    const honoured = fresh.filter((_report, index) => complaints[index]?.suppressionEntryId);
+    for (const complaint of complaints) {
+      if (complaint.suppressionEntryId === null) outcome.failed += 1;
+      else if (complaint.resolution === 'needs_review') outcome.needsReview += 1;
+    }
+    outcome.suppressed = honoured.length;
+    if (honoured.length > 0)
+      outcome.recorded = (await insertReports(this.client, honoured, source)).length;
+    return outcome;
   }
+}
+
+/** Kept with the opt-out, because the date beside it is not when it happened. */
+const TIME_UNREADABLE =
+  'the time in the report could not be read, so this is dated when the report was loaded';
+
+function stopKey(report: ContactReport): string {
+  return `${report.addressNormalized}|${report.kind}`;
 }
 
 async function insertReports(

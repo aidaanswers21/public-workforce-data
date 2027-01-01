@@ -1,4 +1,4 @@
-import { createWriteStream, existsSync } from 'node:fs';
+import { createWriteStream, existsSync, type WriteStream } from 'node:fs';
 import { rename, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { finished } from 'node:stream/promises';
@@ -18,6 +18,7 @@ export const USAGE = `pnpm contacts <command>
 
   import <file.csv> --artifact-id ID --verified-on YYYY-MM-DD --by NAME [--apply]
          [--note TEXT] [--archive-key KEY] [--include-without-email] [--quarantine PATH]
+         [--accept-name-matches | --keep-name-matches-apart]
   report <file.csv|file.ndjson> --reported-by SYSTEM --by NAME
          [--artifact-id ID] [--note TEXT] [--archive-key KEY] [--quarantine PATH]
   suppress (--email ADDRESS | --domain DOMAIN) --reason TEXT --by NAME [--source SOURCE]
@@ -30,7 +31,8 @@ export const USAGE = `pnpm contacts <command>
   seed-reference
 
 import reads only and reports what it would do until --apply is given.
-Every other command that changes something does so at once.`;
+Every other command that changes something does so at once.
+report exits with an error when any row that is or may be a stop was not applied.`;
 
 export interface CommandContext {
   client: SqlClient;
@@ -84,10 +86,16 @@ async function runImport(
       note: { type: 'string' },
       'archive-key': { type: 'string' },
       'include-without-email': { type: 'boolean' },
+      'accept-name-matches': { type: 'boolean' },
+      'keep-name-matches-apart': { type: 'boolean' },
       quarantine: { type: 'string' },
     },
     1,
   );
+  const accept = values['accept-name-matches'] === true;
+  const keepApart = values['keep-name-matches-apart'] === true;
+  if (accept && keepApart)
+    throw new Error('give either --accept-name-matches or --keep-name-matches-apart');
   const filePath = existingFile(positionals[0]);
   const apply = values['apply'] === true;
   const note = text(values, 'note');
@@ -106,6 +114,7 @@ async function runImport(
         verifiedOn: required(values, 'verified-on'),
         recordedBy: required(values, 'by'),
         apply,
+        nameMatches: accept ? 'accept' : keepApart ? 'keep_apart' : 'set_aside',
         includeWithoutEmail: values['include-without-email'] === true,
         ...(note === undefined ? {} : { operatorNote: note }),
         ...(archiveKey === undefined ? {} : { archiveKey }),
@@ -167,7 +176,7 @@ async function runReport(
       context.clock,
     );
     print({ ...summary, quarantineFile: quarantine.path });
-    return summary.failedComplaints === 0 ? 0 : 1;
+    return summary.failedComplaints + summary.possibleStopsNotApplied === 0 ? 0 : 1;
   } finally {
     await quarantine.close();
   }
@@ -279,6 +288,7 @@ async function runExport(
   const partial = `${output}.partial`;
   const stream = createWriteStream(partial, { mode: 0o600 });
   const write = writer(stream);
+  let published = false;
   try {
     const result = await new SendableExportRepository(context.client, context.clock).stream(
       {
@@ -292,15 +302,19 @@ async function runExport(
         ...(statuses === undefined ? {} : { statuses }),
       },
       write,
+      {
+        close: () => close(stream),
+        publish: async () => {
+          await rename(partial, output);
+          published = true;
+        },
+      },
     );
-    stream.end();
-    await finished(stream);
-    await rename(partial, output);
     print({ ...result, output });
     return 0;
   } catch (error) {
     stream.destroy();
-    await rm(partial, { force: true });
+    await rm(published ? output : partial, { force: true });
     throw error;
   }
 }
@@ -360,16 +374,22 @@ function quarantineFile(
   return {
     path,
     write: (entry) => write(`${JSON.stringify(entry)}\n`),
-    close: async () => {
-      stream.end();
-      await finished(stream);
-    },
+    close: () => close(stream),
   };
 }
 
-function writer(stream: ReturnType<typeof createWriteStream>): (chunk: string) => Promise<void> {
+function writer(stream: WriteStream): (chunk: string) => Promise<void> {
+  // The write or the close that failed rejects, and that is where it is handled.
+  // Without a listener the same error would also end the process.
+  stream.on('error', () => undefined);
   return (chunk) =>
     new Promise((resolveWrite, rejectWrite) => {
       stream.write(chunk, (error) => (error ? rejectWrite(error) : resolveWrite()));
     });
+}
+
+async function close(stream: WriteStream): Promise<void> {
+  if (stream.errored !== null) throw stream.errored;
+  stream.end();
+  await finished(stream);
 }

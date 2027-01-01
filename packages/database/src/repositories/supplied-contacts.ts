@@ -41,6 +41,16 @@ export interface HeldAddress {
   personId: Uuid | null;
   classification: EmailClassification;
   employmentAssignmentId: Uuid | null;
+  /** The stored name of the person holding it. Null for an office. */
+  personName: StoredName | null;
+}
+
+export interface StoredName {
+  full: string;
+  first: string | null;
+  middle: string | null;
+  last: string | null;
+  suffix: string | null;
 }
 
 export interface HeldAssignment {
@@ -49,6 +59,7 @@ export interface HeldAssignment {
   organizationId: Uuid;
   organizationalUnitId: Uuid | null;
   titleNormalized: string;
+  isActive: boolean;
   lastSeenAt: Timestamp;
 }
 
@@ -88,7 +99,10 @@ export interface AssignmentWrite {
 export interface AssignmentChange {
   id: Uuid;
   organizationalUnitId: Uuid | null;
+  /** False when the unit is the one already stored and the file gave none. */
+  unitGiven: boolean;
   title: TitleWrite | null;
+  rowNumber: number;
 }
 
 export interface AddressWrite {
@@ -266,11 +280,13 @@ export class SuppliedContactRepository {
   ): Promise<HeldAddress[]> {
     const result = await this.client.query<Record<string, unknown>>(
       `select ea.id, ea.organization_id, ea.address_normalized, ea.person_id, ea.classification,
-              ea.employment_assignment_id
+              ea.employment_assignment_id, p.full_name_published, p.first_name, p.middle_name,
+              p.last_name, p.name_suffix
        from unnest($1::uuid[], $2::text[]) as wanted(organization_id, address_normalized)
        join email_addresses ea
          on ea.address_normalized = wanted.address_normalized
-        and ea.organization_id = wanted.organization_id`,
+        and ea.organization_id = wanted.organization_id
+       left join people p on p.id = ea.person_id`,
       [pairs.map((pair) => pair.organizationId), pairs.map((pair) => pair.addressNormalized)],
     );
     return result.rows.map((row) => ({
@@ -280,6 +296,32 @@ export class SuppliedContactRepository {
       personId: (row['person_id'] as Uuid | null) ?? null,
       classification: row['classification'] as EmailClassification,
       employmentAssignmentId: (row['employment_assignment_id'] as Uuid | null) ?? null,
+      personName:
+        row['person_id'] === null
+          ? null
+          : {
+              full: row['full_name_published'] as string,
+              first: row['first_name'] as string | null,
+              middle: row['middle_name'] as string | null,
+              last: row['last_name'] as string | null,
+              suffix: row['name_suffix'] as string | null,
+            },
+    }));
+  }
+
+  /** Every row holding one of these addresses, at any organization. */
+  async addressHolders(
+    addresses: readonly string[],
+  ): Promise<{ emailAddressId: Uuid; addressNormalized: string }[]> {
+    if (addresses.length === 0) return [];
+    const result = await this.client.query<{ id: Uuid; address_normalized: string }>(
+      `select id, address_normalized from email_addresses
+       where address_normalized = any($1::text[]) order by id`,
+      [[...addresses]],
+    );
+    return result.rows.map((row) => ({
+      emailAddressId: row.id,
+      addressNormalized: row.address_normalized,
     }));
   }
 
@@ -291,13 +333,19 @@ export class SuppliedContactRepository {
     return new Map(result.rows.map((row) => [row.identity_key, row.id]));
   }
 
-  /** Assignments with no start date, which is the only kind this path writes. */
-  async openAssignments(personIds: readonly Uuid[]): Promise<HeldAssignment[]> {
+  /**
+   * Assignments with no start date, which is the only kind this path writes.
+   *
+   * Ended ones are included: the same person, unit and title is one row
+   * whatever its status, so coming back to a job has to find it.
+   */
+  async undatedAssignments(personIds: readonly Uuid[]): Promise<HeldAssignment[]> {
     if (personIds.length === 0) return [];
     const result = await this.client.query<Record<string, unknown>>(
-      `select id, person_id, organization_id, organizational_unit_id, title_normalized, last_seen_at
+      `select id, person_id, organization_id, organizational_unit_id, title_normalized, last_seen_at,
+              assignment_status = 'active' as is_active
        from employment_assignments
-       where person_id = any($1::uuid[]) and assignment_status = 'active' and effective_from is null
+       where person_id = any($1::uuid[]) and effective_from is null
        order by last_seen_at desc, id`,
       [[...personIds]],
     );
@@ -307,6 +355,7 @@ export class SuppliedContactRepository {
       organizationId: row['organization_id'] as Uuid,
       organizationalUnitId: (row['organizational_unit_id'] as Uuid | null) ?? null,
       titleNormalized: (row['title_normalized'] as string | null) ?? '',
+      isActive: row['is_active'] === true,
       lastSeenAt: new Date(row['last_seen_at'] as string | Date).toISOString(),
     }));
   }
@@ -452,14 +501,69 @@ export class SuppliedContactRepository {
     );
   }
 
-  /** A new title or unit. The assignment then cites the file that said so. */
+  /**
+   * A new title or unit, each assignment at most once per call.
+   *
+   * The assignment cites the file its title came from. When a file gives only
+   * one of the two, the unit's own source is kept as an observation, because
+   * one citation cannot serve values from two files.
+   */
   async changeAssignments(
     changes: readonly AssignmentChange[],
     provenance: SuppliedProvenance,
   ): Promise<void> {
     if (changes.length === 0) return;
+    const rows = JSON.stringify(
+      changes.map((change) => ({
+        id: change.id,
+        unit_id: change.organizationalUnitId,
+        unit_given: change.unitGiven,
+        has_title: change.title !== null,
+        row_number: change.rowNumber,
+        ...(change.title === null ? {} : titleJson(change.title)),
+      })),
+    );
+    if (changes.some((change) => change.unitGiven !== (change.title !== null)))
+      await this.client.query(
+        `insert into source_observations (
+           source_document_version_id, evidence_class, entity_type, entity_id, record_key, field,
+           value_raw, value_normalized, extraction_method_code, confidence, selector, observed_at
+         )
+         select case when r.unit_given then $2::uuid else earlier.id end, 'contact',
+                'employment_assignment', emp.id, 'assignment:' || emp.id || ':' || unit.id,
+                'organizational_unit', coalesce(unit.name_source_value, unit.name), unit.name,
+                case when r.unit_given then $3 else emp.extraction_method_code end,
+                case when r.unit_given then $4::numeric else emp.confidence end,
+                case when r.unit_given then 'row:' || r.row_number end,
+                case when r.unit_given then $5::timestamptz else emp.last_seen_at end
+         from jsonb_to_recordset($1::jsonb) as r(
+           id uuid, unit_id uuid, unit_given boolean, has_title boolean, row_number integer
+         )
+         join employment_assignments emp on emp.id = r.id
+         join organizational_units unit on unit.id = r.unit_id
+         cross join lateral (
+           select version.id from source_document_versions version
+           where version.source_document_id = emp.source_document_id
+           order by version.version desc limit 1
+         ) earlier
+         where r.unit_given <> r.has_title
+           and (r.unit_given or not exists (
+             select 1 from source_observations known
+             where known.entity_type = 'employment_assignment' and known.entity_id = emp.id
+               and known.field = 'organizational_unit' and known.value_normalized = unit.name
+           ))
+         on conflict (source_document_version_id, record_key, field) do nothing`,
+        [
+          rows,
+          provenance.sourceDocumentVersionId,
+          METHOD,
+          SUPPLIED_CONFIDENCE,
+          provenance.observedAt,
+        ],
+      );
     await this.client.query(
       `update employment_assignments emp set
+         assignment_status = 'active',
          organizational_unit_id = r.unit_id,
          title_published = case when r.has_title then r.title_published else emp.title_published end,
          title_normalized = case when r.has_title then r.title_normalized else emp.title_normalized end,
@@ -474,22 +578,12 @@ export class SuppliedContactRepository {
          taxonomy_version = case when r.has_title then r.taxonomy_version else emp.taxonomy_version end,
          normalization_confidence = case when r.has_title
            then r.normalization_confidence else emp.normalization_confidence end,
-         source_document_id = $2, extraction_method_code = $3, confidence = $4
+         source_document_id = case when r.has_title then $2 else emp.source_document_id end,
+         extraction_method_code = case when r.has_title then $3 else emp.extraction_method_code end,
+         confidence = case when r.has_title then $4 else emp.confidence end
        from jsonb_to_recordset($1::jsonb) as r(id uuid, unit_id uuid, has_title boolean, ${TITLE_SHAPE})
        where emp.id = r.id`,
-      [
-        JSON.stringify(
-          changes.map((change) => ({
-            id: change.id,
-            unit_id: change.organizationalUnitId,
-            has_title: change.title !== null,
-            ...(change.title === null ? {} : titleJson(change.title)),
-          })),
-        ),
-        provenance.sourceDocumentId,
-        METHOD,
-        SUPPLIED_CONFIDENCE,
-      ],
+      [rows, provenance.sourceDocumentId, METHOD, SUPPLIED_CONFIDENCE],
     );
   }
 

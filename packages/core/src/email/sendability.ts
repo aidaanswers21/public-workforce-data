@@ -33,6 +33,16 @@ export function isSendableValidationStatus(value: string): value is SendableVali
   return (SENDABLE_VALIDATION_STATUSES as readonly string[]).includes(value);
 }
 
+/**
+ * How far a result is from sendable. Higher is worse.
+ *
+ * Settles two results of the same date, where neither can be called newer.
+ */
+export function sendabilityRank(status: EmailValidationStatus): number {
+  const place = (SENDABLE_VALIDATION_STATUSES as readonly string[]).indexOf(status);
+  return place === -1 ? SENDABLE_VALIDATION_STATUSES.length : place;
+}
+
 /** Why an address may be used, or null when it may not. */
 export function sendableReason(
   status: EmailValidationStatus,

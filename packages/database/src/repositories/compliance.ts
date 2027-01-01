@@ -7,6 +7,7 @@ import type {
   Timestamp,
   Uuid,
 } from '@public-workforce/shared-types';
+import { newUuid } from '@public-workforce/core';
 import { runAtomically, type SqlClient } from '../client.js';
 
 export interface AddSuppressionInput {
@@ -48,6 +49,27 @@ export interface RecordComplaintInput {
   personId?: Uuid | null;
   /** Whether to create the matching suppression entry. Defaults to true. */
   suppress?: boolean;
+  createdBy: string;
+}
+
+/** One row of the audit trail. */
+export interface AuditEventInput {
+  actorType?: string;
+  actor: string;
+  action: string;
+  entityType: string;
+  entityId: Uuid | null;
+  payload: Record<string, unknown>;
+}
+
+/** An entry for one address or one person, with the id it will have. */
+export interface ContactSuppression {
+  id: Uuid;
+  scope: 'email' | 'person';
+  value: string;
+  personId: Uuid | null;
+  reason: string;
+  source: SuppressionSource;
   createdBy: string;
 }
 
@@ -105,6 +127,42 @@ export class ComplianceRepository {
       payload: { scope: input.scope, reason: input.reason, source: input.source },
     });
     return id;
+  }
+
+  /**
+   * As `addSuppression` for many addresses, in two statements.
+   *
+   * Every audit write in the database waits for the one before it to commit, so
+   * the audit rows go last and together. Run inside a transaction.
+   */
+  async addSuppressions(entries: readonly ContactSuppression[]): Promise<void> {
+    await this.insertSuppressions(entries);
+    await this.appendAudits(entries.map(suppressionAudit));
+  }
+
+  private async insertSuppressions(entries: readonly ContactSuppression[]): Promise<void> {
+    if (entries.length === 0) return;
+    await this.client.query(
+      `insert into suppression_entries (id, scope, value, person_id, reason, source, created_by)
+       select r.id, r.scope::suppression_scope, lower(btrim(r.value)), r.person_id, r.reason,
+              r.source::suppression_source, r.created_by
+       from jsonb_to_recordset($1::jsonb) as r(
+         id uuid, scope text, value text, person_id uuid, reason text, source text, created_by text
+       )`,
+      [
+        JSON.stringify(
+          entries.map((entry) => ({
+            id: entry.id,
+            scope: entry.scope,
+            value: entry.value,
+            person_id: entry.personId,
+            reason: entry.reason,
+            source: entry.source,
+            created_by: entry.createdBy,
+          })),
+        ),
+      ],
+    );
   }
 
   /** Revocation is the only permitted mutation, and it is itself audited. */
@@ -316,6 +374,168 @@ export class ComplianceRepository {
   }
 
   /**
+   * `recordComplaint` for many email complaints, with the same rules.
+   *
+   * Intake still commits before anything is resolved. Complaints that are not
+   * new, and all of them when resolving the batch fails, go through
+   * `recordComplaint` one at a time, which knows how to retry and how to
+   * report a failure. Returns one result per input, in order.
+   */
+  async recordEmailComplaints(
+    inputs: readonly Omit<RecordComplaintInput, 'contactType' | 'personId' | 'suppress'>[],
+  ): Promise<RecordComplaintResult[]> {
+    if (inputs.length === 0) return [];
+    await this.client.query(
+      `insert into complaints (
+         idempotency_key, received_at, channel, contact_type, contact_value,
+         contact_value_normalized, reason, notes, created_by, resolution
+       )
+       select r.key, coalesce(r.received_at, now()), r.channel::complaint_channel, 'email',
+              r.contact_value, lower(r.contact_value), r.reason, r.notes, r.created_by, 'pending'
+       from jsonb_to_recordset($1::jsonb) as r(
+         key text, received_at timestamptz, channel text, contact_value text, reason text,
+         notes text, created_by text
+       )
+       on conflict (idempotency_key) do nothing`,
+      [
+        JSON.stringify(
+          inputs.map((input) => ({
+            key: input.idempotencyKey.trim(),
+            received_at: input.receivedAt ?? null,
+            channel: input.channel,
+            contact_value: input.contactValue.trim(),
+            reason: input.reason,
+            notes: input.notes ?? null,
+            created_by: input.createdBy,
+          })),
+        ),
+      ],
+    );
+
+    let resolved = new Map<string, RecordComplaintResult>();
+    try {
+      resolved = await runAtomically(this.client, (tx) =>
+        new ComplianceRepository(tx).resolvePendingEmailComplaints(
+          inputs.map((input) => input.idempotencyKey.trim()),
+        ),
+      );
+    } catch {
+      // Nothing of the batch was kept. Each complaint is tried by itself below.
+    }
+    const results: RecordComplaintResult[] = [];
+    for (const input of inputs)
+      results.push(
+        resolved.get(input.idempotencyKey.trim()) ??
+          (await this.recordComplaint({ ...input, contactType: 'email' })),
+      );
+    return results;
+  }
+
+  private async resolvePendingEmailComplaints(
+    idempotencyKeys: readonly string[],
+  ): Promise<Map<string, RecordComplaintResult>> {
+    const pending = await this.client.query<{
+      id: Uuid;
+      idempotency_key: string;
+      channel: string;
+      address: string;
+      reason: string;
+      created_by: string;
+      person_ids: Uuid[] | null;
+    }>(
+      `select c.id, c.idempotency_key, c.channel, c.contact_value_normalized as address, c.reason,
+              c.created_by,
+              (select array_agg(distinct held.person_id) from email_addresses held
+               where held.address_normalized = c.contact_value_normalized
+                 and held.person_id is not null) as person_ids
+       from complaints c
+       where c.idempotency_key = any($1::text[]) and c.resolution = 'pending'
+         and c.contact_type = 'email' and position('@' in c.contact_value_normalized) > 0
+       order by c.id for update of c`,
+      [[...idempotencyKeys]],
+    );
+    const results = new Map<string, RecordComplaintResult>();
+    const entries: ContactSuppression[] = [];
+    const audits: AuditEventInput[] = [];
+    const resolutions: Record<string, unknown>[] = [];
+    const suppress = (
+      complaint: { reason: string; created_by: string },
+      target: Pick<ContactSuppression, 'scope' | 'value' | 'personId'>,
+    ): Uuid => {
+      const entry: ContactSuppression = {
+        ...target,
+        id: newUuid(),
+        reason: complaint.reason,
+        source: 'complaint',
+        createdBy: complaint.created_by,
+      };
+      entries.push(entry);
+      audits.push(suppressionAudit(entry));
+      return entry.id;
+    };
+    for (const complaint of pending.rows) {
+      audits.push({
+        actorType: 'operator',
+        actor: complaint.created_by,
+        action: 'complaint.received',
+        entityType: 'complaint',
+        entityId: complaint.id,
+        payload: { channel: complaint.channel, contactType: 'email' },
+      });
+      const addressEntryId = suppress(complaint, {
+        scope: 'email',
+        value: complaint.address,
+        personId: null,
+      });
+      const people = complaint.person_ids ?? [];
+      const personId = people.length === 1 ? (people[0] ?? null) : null;
+      let reviewReason: string | null = null;
+      let suppressionEntryId = addressEntryId;
+      if (personId !== null) {
+        suppressionEntryId = suppress(complaint, { scope: 'person', value: personId, personId });
+      } else {
+        reviewReason = people.length > 1 ? 'multiple_matching_people' : 'no_matching_person';
+        audits.push({
+          actorType: 'operator',
+          actor: complaint.created_by,
+          action: 'complaint.needs_review',
+          entityType: 'complaint',
+          entityId: complaint.id,
+          payload: { contactType: 'email', reasonCode: reviewReason },
+        });
+      }
+      const resolution = personId === null ? ('needs_review' as const) : ('suppressed' as const);
+      resolutions.push({
+        id: complaint.id,
+        person_id: personId,
+        resolution,
+        review_reason: reviewReason,
+        entry_id: suppressionEntryId,
+      });
+      results.set(complaint.idempotency_key, {
+        complaintId: complaint.id,
+        suppressionEntryId,
+        resolution,
+        reviewReason,
+      });
+    }
+    if (resolutions.length === 0) return results;
+    await this.insertSuppressions(entries);
+    await this.client.query(
+      `update complaints c set person_id = r.person_id,
+         resolution = r.resolution::complaint_resolution, review_reason = r.review_reason,
+         suppression_entry_id = r.entry_id
+       from jsonb_to_recordset($1::jsonb) as r(
+         id uuid, person_id uuid, resolution text, review_reason text, entry_id uuid
+       )
+       where c.id = r.id`,
+      [JSON.stringify(resolutions)],
+    );
+    await this.appendAudits(audits);
+    return results;
+  }
+
+  /**
    * Find the person a complaint is about, or admit that we cannot.
    *
    * An email address is held on the person, so it resolves. A phone number is
@@ -405,6 +625,34 @@ export class ComplianceRepository {
     return id;
   }
 
+  /** Many events, chained one after another by the same function, in one statement. */
+  async appendAudits(events: readonly AuditEventInput[]): Promise<void> {
+    if (events.length === 0) return;
+    await this.client.query(
+      `select audit_event_append(r.actor, r.action, r.entity_type, r.entity_id, r.payload,
+                                 r.actor_type, null)
+       from (
+         select * from jsonb_to_recordset($1::jsonb) as event(
+           position integer, actor text, action text, entity_type text, entity_id uuid,
+           payload jsonb, actor_type text
+         ) order by position
+       ) r`,
+      [
+        JSON.stringify(
+          events.map((event, position) => ({
+            position,
+            actor: event.actor,
+            action: event.action,
+            entity_type: event.entityType,
+            entity_id: event.entityId,
+            payload: event.payload,
+            actor_type: event.actorType ?? 'application',
+          })),
+        ),
+      ],
+    );
+  }
+
   /** Walk the chain and report the first event whose hash does not line up. */
   async verifyAuditChain(): Promise<{ valid: boolean; brokenAtId: Uuid | null }> {
     const result = await this.client.query<Record<string, unknown>>(
@@ -453,6 +701,16 @@ export class ComplianceRepository {
       throw new Error(`complaint ${complaintId} disappeared during resolution`);
     return complaint;
   }
+}
+
+function suppressionAudit(entry: ContactSuppression): AuditEventInput {
+  return {
+    actor: entry.createdBy,
+    action: 'suppression.added',
+    entityType: 'suppression_entry',
+    entityId: entry.id,
+    payload: { scope: entry.scope, reason: entry.reason, source: entry.source },
+  };
 }
 
 function complaintResult(row: Record<string, unknown> | undefined): RecordComplaintResult | null {

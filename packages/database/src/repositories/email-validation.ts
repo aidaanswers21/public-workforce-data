@@ -1,3 +1,4 @@
+import { SENDABLE_VALIDATION_STATUSES } from '@public-workforce/core';
 import type { EmailValidationStatus, Timestamp, Uuid } from '@public-workforce/shared-types';
 import type { SqlClient } from '../client.js';
 
@@ -13,17 +14,24 @@ export interface AddressValidationInput {
   validatedAt: Timestamp;
 }
 
+/** `sendabilityRank` in SQL. The list is a constant of this platform, never input. */
+export function sendabilityRankSql(status: string): string {
+  const order = SENDABLE_VALIDATION_STATUSES.map((value) => `'${value}'`).join(', ');
+  return `coalesce(array_position(array[${order}], ${status}::text), ${SENDABLE_VALIDATION_STATUSES.length + 1})`;
+}
+
 /**
  * Verification results for addresses a source published.
  *
  * Results are history and only ever added. The status on the address is the
  * newest result by the date the check was run, so loading an old file late
- * cannot replace a newer answer.
+ * cannot replace a newer answer. Of two results with one date the less sendable
+ * stands, because nothing says which was later.
  */
 export class EmailValidationRepository {
   constructor(private readonly client: SqlClient) {}
 
-  /** Returns how many results were new. */
+  /** One result per address per call. Returns how many were new. */
   async recordForAddresses(results: readonly AddressValidationInput[]): Promise<number> {
     if (results.length === 0) return 0;
     const inserted = await this.client.query<{ n: number }>(
@@ -55,7 +63,10 @@ export class EmailValidationRepository {
            and not exists (
              select 1 from email_validation_results newer
              where newer.id = address.latest_validation_result_id
-               and newer.validated_at > inserted.validated_at
+               and (newer.validated_at > inserted.validated_at
+                    or (newer.validated_at = inserted.validated_at
+                        and ${sendabilityRankSql('newer.status')}
+                            > ${sendabilityRankSql('inserted.status')}))
            )
        )
        select count(*)::int as n from inserted`,

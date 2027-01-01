@@ -2,9 +2,11 @@ import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import {
   SourcePolicyRegistry,
+  collapseWhitespace,
   newUuid,
   normalizeKey,
   normalizeTitle,
+  sendabilityRank,
   sha256,
   type Clock,
   type NormalizedTitle,
@@ -25,6 +27,7 @@ import {
   type DomainVerdictRun,
   type HeldAddress,
   type HeldAssignment,
+  type StoredName,
   type ObservationWrite,
   type PersonWrite,
   type PhoneWrite,
@@ -33,7 +36,7 @@ import {
   type TitleWrite,
   type UnitWrite,
 } from '@public-workforce/database';
-import type { Uuid } from '@public-workforce/shared-types';
+import type { EmailValidationStatus, Uuid } from '@public-workforce/shared-types';
 import { parseDelimitedObjects } from './delimited.js';
 import {
   WORKED_OUT_NAME_REASON,
@@ -41,14 +44,16 @@ import {
   groupKey,
   planOrganizations,
   type EmployerGroup,
+  type NameMatchDecision,
   type OrganizationPlan,
 } from './organizations.js';
 import {
   CONTACT_FILE_COLUMNS,
   prepareRow,
   type EmployerLabel,
-  type PreparedAddress,
+  type AddressCheck,
   type PreparedRow,
+  type PublishedName,
   type RowContext,
 } from './prepare-row.js';
 
@@ -76,6 +81,8 @@ export interface ContactImportInput {
   /** Where the original is kept in private storage. */
   archiveKey?: string;
   includeWithoutEmail?: boolean;
+  /** What to do with employers matched on their mail domain under another name. */
+  nameMatches?: NameMatchDecision;
   onReject?: (entry: { row: number; reason: string }) => void | Promise<void>;
   onProgress?: (rows: number) => void;
   batchSize?: number;
@@ -152,11 +159,18 @@ export async function importContactFile(
 
   const groups = new Map<string, EmployerGroup>();
   const domains = new Set<string>();
+  // One file can list an address twice and disagree with itself.
+  const leastSendable = new Map<string, EmailValidationStatus>();
   const fileHash = await readRows(input.filePath, (values, rowNumber) => {
     const outcome = prepareRow(values, rowNumber, context);
-    if (outcome.outcome !== 'prepared') return;
-    addToGroups(groups, outcome.row);
-    if (outcome.row.address !== null) domains.add(outcome.row.address.domain);
+    if (outcome.outcome === 'skipped_without_email') return;
+    if (outcome.outcome === 'prepared') addToGroups(groups, outcome.row);
+    const check = outcome.outcome === 'prepared' ? outcome.row.address : outcome.check;
+    if (check === null) return;
+    domains.add(check.domain);
+    const held = leastSendable.get(check.normalized);
+    if (held === undefined || sendabilityRank(check.status) > sendabilityRank(held))
+      leastSendable.set(check.normalized, check.status);
   });
   const fileIdentity = {
     kind: 'contact_file' as const,
@@ -167,7 +181,11 @@ export async function importContactFile(
   const existingFile = await files.assertSameFile(fileIdentity);
 
   const stateCodes = [...new Set([...groups.values()].map((group) => group.stateCode))];
-  let plan = planOrganizations(groups, await contacts.organizationsInStates(stateCodes));
+  let plan = planOrganizations(
+    groups,
+    await contacts.organizationsInStates(stateCodes),
+    input.nameMatches,
+  );
   let provenance: SuppliedProvenance | null = null;
   let fileId: Uuid | null = null;
   const observedAt = `${input.verifiedOn}T00:00:00.000Z`;
@@ -191,7 +209,11 @@ export async function importContactFile(
     plan = await runAtomically(client, async (tx) => {
       const scoped = new SuppliedContactRepository(tx);
       await scoped.lock();
-      const settled = planOrganizations(groups, await scoped.organizationsInStates(stateCodes));
+      const settled = planOrganizations(
+        groups,
+        await scoped.organizationsInStates(stateCodes),
+        input.nameMatches,
+      );
       await scoped.createOrganizations(settled.create, recorded);
       return settled;
     });
@@ -234,12 +256,28 @@ export async function importContactFile(
   const seenWithoutEmail = new Set<string>();
   const newUnits = new Set<string>();
   let batch: PlacedRow[] = [];
+  let aside: AsideCheck[] = [];
+  const setAside = async (
+    row: number,
+    reason: string,
+    check: AddressCheck | null,
+  ): Promise<void> => {
+    await reject(row, reason);
+    if (check !== null) aside.push({ rowNumber: row, check });
+    await flushWhenFull();
+  };
+  const flushWhenFull = async (): Promise<void> => {
+    if (batch.length + aside.length >= (input.batchSize ?? BATCH_SIZE)) await flush();
+  };
   const flush = async (): Promise<void> => {
-    if (batch.length === 0) return;
+    if (batch.length + aside.length === 0) return;
     const rows = batch;
+    const checks = aside;
     batch = [];
+    aside = [];
     const run = (tx: SqlClient): Promise<BatchOutcome> =>
-      storeBatch(tx, rows, {
+      storeBatch(tx, rows, checks, {
+        leastSendable,
         provenance,
         observedAt,
         artifactId: fileIdentity.artifactId,
@@ -248,7 +286,16 @@ export async function importContactFile(
         newUnits,
         mayChange: existingFile?.completedAt == null,
       });
-    const outcome = provenance === null ? await run(client) : await runAtomically(client, run);
+    let outcome: BatchOutcome;
+    try {
+      outcome = provenance === null ? await run(client) : await runAtomically(client, run);
+    } catch (error) {
+      const numbers = [...rows.map(({ row }) => row.rowNumber), ...checks.map((c) => c.rowNumber)];
+      throw new Error(
+        `nothing was stored from rows ${rowRanges(numbers)}: ${error instanceof Error ? error.message : String(error)}`,
+        { cause: error },
+      );
+    }
     for (const entry of outcome.rejected) await reject(entry.row, entry.reason);
     summary.units.created += outcome.unitsCreated;
     summary.people.created += outcome.peopleCreated;
@@ -268,17 +315,17 @@ export async function importContactFile(
       summary.skippedWithoutEmail += 1;
       return;
     }
-    if (outcome.outcome === 'rejected') return reject(rowNumber, outcome.reason);
+    if (outcome.outcome === 'rejected') return setAside(rowNumber, outcome.reason, outcome.check);
     const row = outcome.row;
     const decision = plan.decisions.get(groupKey(row));
     if (decision === undefined) throw new Error('the file changed while it was being read');
-    if ('reason' in decision) return reject(rowNumber, decision.reason);
+    if ('reason' in decision) return setAside(rowNumber, decision.reason, row.address);
     if (row.address !== null) {
       if (seenAddresses.has(row.address.normalized))
-        return reject(rowNumber, 'address_repeated_in_file');
+        return setAside(rowNumber, 'address_repeated_in_file', row.address);
       const owners = plan.domainOwners.get(`${row.stateCode}|${row.address.domain}`);
       if (owners !== undefined && !owners.has(decision.organizationId))
-        return reject(rowNumber, 'address_domain_belongs_to_another_organization');
+        return setAside(rowNumber, 'address_domain_belongs_to_another_organization', row.address);
       seenAddresses.add(row.address.normalized);
     } else {
       const key = identityKeyOf(row, decision.organizationId);
@@ -289,7 +336,7 @@ export async function importContactFile(
     if (context.policies.evaluate(row.sourcePageUrl).policyId === null)
       summary.sourcePagesWithoutPolicy += 1;
     batch.push({ row, organizationId: decision.organizationId });
-    if (batch.length >= (input.batchSize ?? BATCH_SIZE)) await flush();
+    await flushWhenFull();
   });
   await flush();
   if (secondHash !== fileHash) throw new Error('the file changed while it was being read');
@@ -318,6 +365,12 @@ interface PlacedRow {
   organizationId: Uuid;
 }
 
+/** The verification result of a row that is not stored itself. */
+interface AsideCheck {
+  rowNumber: number;
+  check: AddressCheck;
+}
+
 interface BatchOutcome {
   rejected: { row: number; reason: string }[];
   unitsCreated: number;
@@ -337,14 +390,19 @@ interface BatchOutcome {
 async function storeBatch(
   client: SqlClient,
   rows: readonly PlacedRow[],
+  aside: readonly AsideCheck[],
   run: {
+    leastSendable: ReadonlyMap<string, EmailValidationStatus>;
     provenance: SuppliedProvenance | null;
     observedAt: string;
     artifactId: string;
     titles: TitleCache;
     plan: OrganizationPlan;
     newUnits: Set<string>;
-    /** False once this file has been loaded: a repeat may add, never rewrite. */
+    /**
+     * False once this file has been loaded. A repeat then leaves alone whoever
+     * it has already seen, and still updates a row that was set aside before.
+     */
     mayChange: boolean;
   },
 ): Promise<BatchOutcome> {
@@ -376,6 +434,7 @@ async function storeBatch(
       .map(({ row, organizationId }) => identityKeyOf(row, organizationId)),
   );
 
+  const checks = aside.map((entry) => entry.check);
   const kept: {
     placed: PlacedRow;
     personId: Uuid | null;
@@ -386,6 +445,7 @@ async function storeBatch(
     const { row, organizationId } = placed;
     const reject = (reason: string): void => {
       outcome.rejected.push({ row: row.rowNumber, reason });
+      if (row.address !== null) checks.push(row.address);
     };
     const holders =
       row.address === null ? [] : (held.get(`${organizationId}|${row.address.normalized}`) ?? []);
@@ -408,6 +468,11 @@ async function storeBatch(
     const personId = people[0] ?? byIdentity.get(identityKeyOf(row, organizationId)) ?? null;
     if (personId === null && row.name === null) {
       reject(WORKED_OUT_NAME_REASON);
+      continue;
+    }
+    const stored = holders.find((entry) => entry.personId === personId)?.personName ?? null;
+    if (row.name !== null && stored !== null && !isSameName(row.name, stored)) {
+      reject('published_name_differs_from_stored');
       continue;
     }
     kept.push({
@@ -440,7 +505,7 @@ async function storeBatch(
   }
 
   const assignmentsByPerson = groupBy(
-    await contacts.openAssignments(
+    await contacts.undatedAssignments(
       kept.flatMap(({ personId, isNew }) => (personId === null || isNew ? [] : [personId])),
     ),
     (assignment) => `${assignment.personId}|${assignment.organizationId}`,
@@ -448,12 +513,15 @@ async function storeBatch(
 
   const newPeople: PersonWrite[] = [];
   const newAssignments: AssignmentWrite[] = [];
-  const changes: AssignmentChange[] = [];
+  // A person with two addresses can have two rows here. Their changes happen in
+  // file order, one call each, as they would in two batches.
+  const changes: AssignmentChange[][] = [];
+  const changesOf = new Map<Uuid, number>();
   const newAddresses: AddressWrite[] = [];
   const links: { emailAddressId: Uuid; employmentAssignmentId: Uuid }[] = [];
-  const phones: PhoneWrite[] = [];
+  const phones = new Map<string, PhoneWrite>();
   const observations: ObservationWrite[] = [];
-  const results: AddressValidationInput[] = [];
+  const results = new Map<Uuid, AddressValidationInput>();
   const seen = { people: [] as Uuid[], assignments: [] as Uuid[], addresses: [] as Uuid[] };
 
   for (const { placed, personId, isNew, email } of kept) {
@@ -463,10 +531,9 @@ async function storeBatch(
     if (personId !== null) {
       const title = run.titles.normalize(row.title, run.plan.sectors.get(organizationId));
       const unit = row.unit;
-      const unitId =
-        unit === null
-          ? null
-          : (unitIds.ids.get(unitKey(organizationId, unit.nameNormalized)) ?? null);
+      const key = unit === null ? null : unitKey(organizationId, unit.nameNormalized);
+      // A dry run has no id for a unit it would create. The key stands in.
+      const unitId = key === null ? null : (unitIds.ids.get(key) ?? key);
       if (isNew && row.name !== null) {
         outcome.peopleCreated += 1;
         newPeople.push({
@@ -484,16 +551,28 @@ async function storeBatch(
         seen.people.push(personId);
       }
 
-      const open = assignmentsByPerson.get(`${personId}|${organizationId}`) ?? [];
-      const settled = settleAssignment(open, email?.employmentAssignmentId ?? null, {
-        title: row.title === null ? null : title,
+      const personKey = `${personId}|${organizationId}`;
+      const known = assignmentsByPerson.get(personKey) ?? [];
+      assignmentsByPerson.set(personKey, known);
+      const settled = settleAssignment(known, email?.employmentAssignmentId ?? null, {
+        title,
+        titleGiven: row.title !== null,
         unitId,
-        unitIsNew: unit !== null && unitId === null,
         observedAt: run.observedAt,
         mayChange: run.mayChange,
+        rowNumber: row.rowNumber,
       });
       if (settled.kind === 'new') {
         assignmentId = newUuid();
+        known.push({
+          id: assignmentId,
+          personId,
+          organizationId,
+          organizationalUnitId: unitId,
+          titleNormalized: title.titleNormalized,
+          isActive: true,
+          lastSeenAt: run.observedAt,
+        });
         newAssignments.push({
           id: assignmentId,
           personId,
@@ -504,11 +583,15 @@ async function storeBatch(
       } else {
         assignmentId = settled.id;
         seen.assignments.push(assignmentId);
-        if (settled.change !== null) changes.push(settled.change);
+        if (settled.change !== null) {
+          const turn = changesOf.get(personId) ?? 0;
+          changesOf.set(personId, turn + 1);
+          (changes[turn] ??= []).push(settled.change);
+        }
         if (settled.change !== null || settled.moved) outcome.assignmentsChanged += 1;
       }
       if (row.phone !== null)
-        phones.push({
+        phones.set(`${personId}|${organizationId}|${row.phone.valueNormalized}`, {
           personId,
           employmentAssignmentId: assignmentId,
           organizationId,
@@ -539,7 +622,7 @@ async function storeBatch(
         if (assignmentId !== null && email.employmentAssignmentId !== assignmentId)
           links.push({ emailAddressId, employmentAssignmentId: assignmentId });
       }
-      results.push(validationOf(emailAddressId, row.address, run));
+      results.set(emailAddressId, validationOf(emailAddressId, row.address, run));
     }
 
     const entity =
@@ -569,21 +652,28 @@ async function storeBatch(
       });
   }
 
+  const checkOf = new Map(checks.map((check) => [check.normalized, check]));
+  for (const holder of await contacts.addressHolders([...checkOf.keys()])) {
+    const check = checkOf.get(holder.addressNormalized);
+    if (check !== undefined && !results.has(holder.emailAddressId))
+      results.set(holder.emailAddressId, validationOf(holder.emailAddressId, check, run));
+  }
+
   if (run.provenance === null) {
-    outcome.validationResultsAdded = results.length;
-    outcome.phonesAdded = phones.length;
+    outcome.validationResultsAdded = results.size;
+    outcome.phonesAdded = phones.size;
     return outcome;
   }
   await contacts.insertPeople(newPeople, run.provenance);
   await contacts.insertAssignments(newAssignments, run.provenance);
-  await contacts.changeAssignments(changes, run.provenance);
+  for (const turn of changes) await contacts.changeAssignments(turn, run.provenance);
   await contacts.insertAddresses(newAddresses, run.provenance);
   await contacts.relinkAddresses(links);
-  outcome.phonesAdded = await contacts.recordPhones(phones, run.provenance);
+  outcome.phonesAdded = await contacts.recordPhones([...phones.values()], run.provenance);
   await contacts.recordObservations(observations, run.provenance);
-  outcome.validationResultsAdded = await new EmailValidationRepository(client).recordForAddresses(
-    results,
-  );
+  outcome.validationResultsAdded = await new EmailValidationRepository(client).recordForAddresses([
+    ...results.values(),
+  ]);
   await contacts.markSeen('people', seen.people, run.observedAt);
   await contacts.markSeen('employment_assignments', seen.assignments, run.observedAt);
   await contacts.markSeen('email_addresses', seen.addresses, run.observedAt);
@@ -594,65 +684,136 @@ type SettledAssignment =
   { kind: 'new' } | { kind: 'held'; id: Uuid; change: AssignmentChange | null; moved: boolean };
 
 /**
- * Which assignment the row describes now.
+ * Which assignment the row describes now. Updates `known` to match.
  *
  * A later file replaces the title and the unit in place. An empty title or
  * unit says nothing and keeps what is stored, and a file older than what is
- * stored changes nothing.
+ * stored changes nothing. An ended assignment is never rewritten: the same job
+ * seen again is the same row, in force again.
  */
 function settleAssignment(
-  open: readonly HeldAssignment[],
+  known: readonly HeldAssignment[],
   linkedId: Uuid | null,
   next: {
-    title: TitleWrite | null;
+    title: TitleWrite;
+    titleGiven: boolean;
     unitId: Uuid | null;
-    unitIsNew: boolean;
     observedAt: string;
     mayChange: boolean;
+    rowNumber: number;
   },
 ): SettledAssignment {
-  const current = open.find((entry) => entry.id === linkedId) ?? open[0];
-  if (current === undefined) return { kind: 'new' };
-  const unchanged = { kind: 'held' as const, id: current.id, change: null, moved: false };
-  if (!next.mayChange || next.observedAt < current.lastSeenAt) return unchanged;
+  const active = known.filter((entry) => entry.isActive);
+  const current = active.find((entry) => entry.id === linkedId) ?? active[0];
+  const unitId = next.unitId ?? current?.organizationalUnitId ?? null;
+  const titleNormalized =
+    next.titleGiven || current === undefined ? next.title.titleNormalized : current.titleNormalized;
+  const isDescribed = (entry: HeldAssignment): boolean =>
+    entry.organizationalUnitId === unitId && entry.titleNormalized === titleNormalized;
+  const same =
+    current !== undefined && isDescribed(current)
+      ? current
+      : (active.find(isDescribed) ?? known.find(isDescribed));
+  const unchanged = (entry: HeldAssignment): SettledAssignment => ({
+    kind: 'held',
+    id: entry.id,
+    change: null,
+    moved: false,
+  });
+  const isStale = (entry: HeldAssignment): boolean =>
+    next.mayChange ? next.observedAt < entry.lastSeenAt : next.observedAt <= entry.lastSeenAt;
 
-  const unitId = next.unitId ?? current.organizationalUnitId;
-  const titleNormalized = next.title?.titleNormalized ?? current.titleNormalized;
-  if (
-    !next.unitIsNew &&
-    unitId === current.organizationalUnitId &&
-    titleNormalized === current.titleNormalized
-  )
-    return unchanged;
-  const already = open.find(
-    (entry) =>
-      entry.organizationalUnitId === unitId &&
-      entry.titleNormalized === titleNormalized &&
-      !next.unitIsNew,
-  );
-  if (already !== undefined)
-    return { kind: 'held', id: already.id, change: null, moved: already.id !== linkedId };
+  const standing = current ?? known.find((entry) => entry.id === linkedId) ?? same ?? known[0];
+  if (standing === undefined) return { kind: 'new' };
+  if (same === standing && same.isActive) return unchanged(same);
+  if (isStale(standing) || (same !== undefined && !same.isActive && isStale(same)))
+    return unchanged(standing);
+  if (same?.isActive === true)
+    return { kind: 'held', id: same.id, change: null, moved: same.id !== linkedId };
+  const target = same ?? current;
+  if (target === undefined) return { kind: 'new' };
+  Object.assign(target, {
+    organizationalUnitId: unitId,
+    titleNormalized,
+    isActive: true,
+    lastSeenAt: next.observedAt,
+  });
   return {
     kind: 'held',
-    id: current.id,
-    change: { id: current.id, organizationalUnitId: unitId, title: next.title },
-    moved: false,
+    id: target.id,
+    change: {
+      id: target.id,
+      organizationalUnitId: unitId,
+      unitGiven: next.unitId !== null,
+      title: next.titleGiven ? next.title : null,
+      rowNumber: next.rowNumber,
+    },
+    moved: target.id !== linkedId,
   };
 }
 
+/**
+ * The result a file gives for an address, as one answer per file.
+ *
+ * Where the file lists the address more than once and disagrees with itself
+ * the least sendable result is the answer, and the row's own one is kept in
+ * the raw record.
+ */
 function validationOf(
   emailAddressId: Uuid,
-  address: PreparedAddress,
-  run: { artifactId: string; observedAt: string },
+  check: AddressCheck,
+  run: {
+    artifactId: string;
+    observedAt: string;
+    leastSendable: ReadonlyMap<string, EmailValidationStatus>;
+  },
 ): AddressValidationInput {
+  const status = run.leastSendable.get(check.normalized) ?? check.status;
   return {
     emailAddressId,
     provider: SUPPLIED_FILE_PROVIDER,
     providerRequestId: run.artifactId,
-    status: address.status,
-    raw: { ...address.raw, artifactId: run.artifactId },
+    status,
+    raw: {
+      ...check.raw,
+      artifactId: run.artifactId,
+      ...(status === check.status ? {} : { resultOnThisRow: check.status }),
+    },
     validatedAt: run.observedAt,
   };
+}
+
+/**
+ * Whether a published name can be the stored one.
+ *
+ * Case, spacing and accents do not count, and neither does a middle name or
+ * suffix only one side has. Anything else may be somebody new at the address.
+ */
+function isSameName(published: PublishedName, stored: StoredName): boolean {
+  const key = (value: string | null): string =>
+    value === null ? '' : normalizeKey(value) || collapseWhitespace(value).toLowerCase();
+  const compatible = (a: string, b: string): boolean => a === '' || b === '' || a === b;
+  if (key(published.full) === key(stored.full)) return true;
+  const [first, last] = [key(published.first), key(published.last)];
+  return (
+    first !== '' &&
+    last !== '' &&
+    first === key(stored.first) &&
+    last === key(stored.last) &&
+    compatible(key(published.middle).slice(0, 1), key(stored.middle).slice(0, 1)) &&
+    compatible(key(published.suffix), key(stored.suffix))
+  );
+}
+
+/** `1 to 3, 7`, so an error over a whole batch stays readable. */
+function rowRanges(numbers: readonly number[]): string {
+  const ranges: [number, number][] = [];
+  for (const number of [...numbers].sort((a, b) => a - b)) {
+    const last = ranges.at(-1);
+    if (last !== undefined && number <= last[1] + 1) last[1] = number;
+    else ranges.push([number, number]);
+  }
+  return ranges.map(([from, to]) => (from === to ? `${from}` : `${from} to ${to}`)).join(', ');
 }
 
 /**

@@ -24,6 +24,15 @@ export interface EmployerGroup {
  */
 export const WORKED_OUT_NAME_REASON = 'name_not_published_and_schema_requires_one';
 
+/** A match on the mail domain under another name waits for somebody to confirm it. */
+export const UNCONFIRMED_MATCH_REASON = 'organization_matched_under_another_name';
+
+/**
+ * What to do about those matches: wait, use the stored organization, or keep
+ * the employer in the file as one of its own.
+ */
+export type NameMatchDecision = 'set_aside' | 'accept' | 'keep_apart';
+
 export interface OrganizationPlan {
   /** Organization id or the reason there is none, by group key. */
   decisions: Map<string, { organizationId: Uuid } | { reason: string }>;
@@ -67,21 +76,30 @@ export function addToGroups(groups: Map<string, EmployerGroup>, row: PreparedRow
 /**
  * Decide which organization each employer in the file is.
  *
- * In order: the one whose mail domains include the employer's, the one with
- * exactly this name in the same state and kind, or a new one flagged for
- * review. Two candidates are never settled by preference. They are narrowed by
- * the exact name or the rows are set aside for a person.
+ * In order: the one of the same kind whose mail domains include the employer's,
+ * the one with exactly this name in the same state and kind, or a new one
+ * flagged for review. Two candidates are never settled by preference. They are
+ * narrowed by the exact name or the rows are set aside for a person.
+ *
+ * A shared mail domain alone never merges two employers: a regional office
+ * often runs mail for several. Under another name it is a question for a
+ * person, and `nameMatches` is the answer.
  */
 export function planOrganizations(
   groups: ReadonlyMap<string, EmployerGroup>,
   known: readonly KnownOrganization[],
+  nameMatches: NameMatchDecision = 'set_aside',
 ): OrganizationPlan {
   const byDomain = new Map<string, KnownOrganization[]>();
   const byName = new Map<string, KnownOrganization[]>();
   for (const organization of known) {
     for (const stateCode of organization.stateCodes) {
       for (const domain of organization.emailDomains)
-        append(byDomain, `${stateCode}|${domain}`, organization);
+        append(
+          byDomain,
+          `${stateCode}|${organization.organizationTypeCode}|${domain}`,
+          organization,
+        );
       append(
         byName,
         `${stateCode}|${organization.organizationTypeCode}|${organization.nameNormalized}`,
@@ -99,18 +117,25 @@ export function planOrganizations(
     decisions: new Map(),
     create: [],
     sectors: new Map(),
-    domainOwners: new Map(
-      [...byDomain].map(([key, owners]) => [key, new Set(owners.map((owner) => owner.id))]),
-    ),
+    domainOwners: new Map(),
     matchedUnderAnotherName: [],
     matchedByDomain: 0,
     matchedByName: 0,
   };
 
+  // Whose mail it is does not depend on the kind of employer.
+  for (const organization of known)
+    for (const stateCode of organization.stateCodes)
+      for (const domain of organization.emailDomains)
+        addOwner(plan.domainOwners, `${stateCode}|${domain}`, organization.id);
+
   for (const [key, group] of groups) {
     const domain = mostFrequent(group.domains)[0] ?? null;
     const named = byName.get(key) ?? [];
-    const sharing = domain === null ? [] : (byDomain.get(`${group.stateCode}|${domain}`) ?? []);
+    const sharing =
+      domain === null
+        ? []
+        : (byDomain.get(`${group.stateCode}|${group.organizationTypeCode}|${domain}`) ?? []);
     const both = sharing.filter((entry) => named.includes(entry));
 
     let match: KnownOrganization | null = null;
@@ -120,11 +145,16 @@ export function planOrganizations(
     } else if (sharing.length > 0 && named.length > 0 && both.length === 0) {
       plan.decisions.set(key, { reason: 'organization_domain_and_name_disagree' });
       continue;
-    } else if (sharing.length === 1 && !namedInFile.has((sharing[0] as KnownOrganization).id)) {
+    } else if (
+      sharing.length > 0 &&
+      nameMatches !== 'keep_apart' &&
+      !sharing.every((entry) => namedInFile.has(entry.id))
+    ) {
+      if (sharing.length > 1) {
+        plan.decisions.set(key, { reason: 'organization_domain_matches_several' });
+        continue;
+      }
       match = sharing[0] ?? null;
-    } else if (sharing.length > 1) {
-      plan.decisions.set(key, { reason: 'organization_domain_matches_several' });
-      continue;
     } else if (named.length === 1) {
       match = named[0] ?? null;
       via = 'name';
@@ -134,16 +164,21 @@ export function planOrganizations(
     }
 
     if (match !== null) {
-      plan.decisions.set(key, { organizationId: match.id });
-      plan.sectors.set(match.id, match);
-      if (via === 'domain') plan.matchedByDomain += 1;
-      else plan.matchedByName += 1;
-      if (match.nameNormalized !== group.nameNormalized)
+      if (match.nameNormalized !== group.nameNormalized) {
         plan.matchedUnderAnotherName.push({
           stateCode: group.stateCode,
           fileName: group.name,
           storedName: match.name,
         });
+        if (nameMatches !== 'accept') {
+          plan.decisions.set(key, { reason: UNCONFIRMED_MATCH_REASON });
+          continue;
+        }
+      }
+      plan.decisions.set(key, { organizationId: match.id });
+      plan.sectors.set(match.id, match);
+      if (via === 'domain') plan.matchedByDomain += 1;
+      else plan.matchedByName += 1;
       continue;
     }
 
@@ -166,12 +201,7 @@ export function planOrganizations(
     });
     plan.decisions.set(key, { organizationId: id });
     plan.sectors.set(id, group);
-    if (domain !== null) {
-      const ownerKey = `${group.stateCode}|${domain}`;
-      const owners = plan.domainOwners.get(ownerKey) ?? new Set<Uuid>();
-      owners.add(id);
-      plan.domainOwners.set(ownerKey, owners);
-    }
+    if (domain !== null) addOwner(plan.domainOwners, `${group.stateCode}|${domain}`, id);
   }
   return plan;
 }
@@ -181,6 +211,12 @@ function mostFrequent(counts: ReadonlyMap<string, number>): string[] {
   return [...counts]
     .sort(([a, countA], [b, countB]) => countB - countA || (a < b ? -1 : 1))
     .map(([value]) => value);
+}
+
+function addOwner(owners: Map<string, Set<Uuid>>, key: string, id: Uuid): void {
+  const held = owners.get(key);
+  if (held === undefined) owners.set(key, new Set([id]));
+  else held.add(id);
 }
 
 function increment(counts: Map<string, number>, key: string): void {

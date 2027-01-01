@@ -55,6 +55,8 @@ const ORG_ANCESTRY_CTE = `
  * `active_suppressions` holds every scope except email and domain, which
  * `addressSuppressionFilter` checks against the table. They are most of the
  * entries there are, and nothing that reads this list looks at them.
+ * `group_suppressions` leaves out person entries as well. It is read once per
+ * row, so it has to stay short however many people have complained.
  */
 export const SUPPRESSED_SUBTREES_CTE = `
   active_suppressions as materialized (
@@ -63,6 +65,9 @@ export const SUPPRESSED_SUBTREES_CTE = `
       and effective_at <= $1::timestamptz
       and (expires_at is null or expires_at > $1::timestamptz)
       and scope not in ('email', 'domain')
+  ),
+  group_suppressions as materialized (
+    select * from active_suppressions where scope <> 'person'
   ),
   suppressed_subtree_organizations as (
     select organization_id
@@ -117,7 +122,7 @@ export const SUPPRESSION_FILTER = `
   )
   and
   not exists (
-    select 1 from active_suppressions s
+    select 1 from group_suppressions s
     where (
         s.scope = 'global'
         or (s.scope = 'organization' and s.organization_id = emp.organization_id)

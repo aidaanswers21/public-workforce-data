@@ -11,6 +11,7 @@ export interface SuppliedFile {
   /** Calendar date, `YYYY-MM-DD`. Set for a contact file only. */
   verifiedOn: string | null;
   rowCounts: Record<string, unknown>;
+  recordedAt: string;
   completedAt: string | null;
   sourceDocumentId: Uuid;
   sourceDocumentVersionId: Uuid;
@@ -38,7 +39,7 @@ export class SuppliedFileRepository {
   async find(artifactId: string): Promise<SuppliedFile | null> {
     const result = await this.client.query<Record<string, unknown>>(
       `select id, kind, artifact_id, sha256, verified_on::text as verified_on, row_counts,
-              completed_at, source_document_id, source_document_version_id
+              recorded_at, completed_at, source_document_id, source_document_version_id
        from supplied_files where artifact_id = $1`,
       [artifactId],
     );
@@ -52,6 +53,7 @@ export class SuppliedFileRepository {
       sha256: row['sha256'] as string,
       verifiedOn: row['verified_on'] as string | null,
       rowCounts: row['row_counts'] as Record<string, unknown>,
+      recordedAt: new Date(row['recorded_at'] as string | Date).toISOString(),
       completedAt: completedAt === null ? null : new Date(completedAt).toISOString(),
       sourceDocumentId: row['source_document_id'] as Uuid,
       sourceDocumentVersionId: row['source_document_version_id'] as Uuid,
