@@ -313,7 +313,12 @@ async function runExport(
     print({ ...result, output });
     return 0;
   } catch (error) {
-    stream.destroy();
+    // Destroyed while it is still opening, it would make the file after the removal.
+    await new Promise<void>((done) => {
+      if (stream.closed) return done();
+      stream.once('close', done);
+      stream.destroy();
+    });
     await rm(published ? output : partial, { force: true });
     throw error;
   }

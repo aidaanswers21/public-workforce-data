@@ -1,5 +1,11 @@
-import type { EmailClassification, Timestamp, Uuid } from '@public-workforce/shared-types';
+import type {
+  EmailClassification,
+  EmailValidationStatus,
+  Timestamp,
+  Uuid,
+} from '@public-workforce/shared-types';
 import type { SqlClient } from '../client.js';
+import { NEWEST_STATUS } from './email-validation.js';
 
 /** An organization a supplied file could be talking about. */
 export interface KnownOrganization {
@@ -309,19 +315,33 @@ export class SuppliedContactRepository {
     }));
   }
 
-  /** Every row holding one of these addresses, at any organization. */
-  async addressHolders(
-    addresses: readonly string[],
-  ): Promise<{ emailAddressId: Uuid; addressNormalized: string }[]> {
+  /** Who holds each of these addresses, at any organization, and its newest result. */
+  async addressStandings(addresses: readonly string[]): Promise<
+    {
+      addressNormalized: string;
+      /** Null when nobody has checked it. */
+      status: EmailValidationStatus | null;
+      emailAddressIds: Uuid[];
+    }[]
+  > {
     if (addresses.length === 0) return [];
-    const result = await this.client.query<{ id: Uuid; address_normalized: string }>(
-      `select id, address_normalized from email_addresses
-       where address_normalized = any($1::text[]) order by id`,
+    const result = await this.client.query<{
+      address_normalized: string;
+      status: EmailValidationStatus | null;
+      ids: Uuid[];
+    }>(
+      `select other.address_normalized, ${NEWEST_STATUS} as status,
+              array_agg(other.id order by other.id) as ids
+       from email_addresses other
+       left join email_validation_results result on result.id = other.latest_validation_result_id
+       where other.address_normalized = any($1::text[])
+       group by other.address_normalized`,
       [[...addresses]],
     );
     return result.rows.map((row) => ({
-      emailAddressId: row.id,
       addressNormalized: row.address_normalized,
+      status: row.status,
+      emailAddressIds: row.ids,
     }));
   }
 

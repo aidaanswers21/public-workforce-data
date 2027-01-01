@@ -256,6 +256,12 @@ independent review and the human owner; it is not approval.
   the next one. Recording the other name on the organization would end that.
 - **An address that may have passed to somebody new keeps the old name.** The row
   is set aside and the stored person stays exportable until somebody decides.
+  Holding the address out of exports would be safer. It needs a hold an operator
+  can see and lift, which nothing here offers: a suppression can be added by
+  command but not revoked by one, and short forms such as Bob and Robert would be
+  held too.
+- **An employer that moves to a mail domain another one owns needs its
+  `email_domains` edited by hand.** Neither flag settles it and no command does.
 - **Phones on office rows are counted and not stored.**
 
 ## Contact store

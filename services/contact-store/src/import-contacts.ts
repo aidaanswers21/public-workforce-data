@@ -3,6 +3,7 @@ import { createReadStream } from 'node:fs';
 import {
   SourcePolicyRegistry,
   collapseWhitespace,
+  isSendableValidationStatus,
   newUuid,
   normalizeKey,
   normalizeTitle,
@@ -37,7 +38,7 @@ import {
   type UnitWrite,
 } from '@public-workforce/database';
 import type { EmailValidationStatus, Uuid } from '@public-workforce/shared-types';
-import { parseDelimitedObjects } from './delimited.js';
+import { readDelimited, type DelimitedRow } from './delimited.js';
 import {
   WORKED_OUT_NAME_REASON,
   addToGroups,
@@ -161,8 +162,9 @@ export async function importContactFile(
   const domains = new Set<string>();
   // One file can list an address twice and disagree with itself.
   const leastSendable = new Map<string, EmailValidationStatus>();
-  const fileHash = await readRows(input.filePath, (values, rowNumber) => {
-    const outcome = prepareRow(values, rowNumber, context);
+  const fileHash = await readRows(input.filePath, (read, rowNumber) => {
+    if (holdsOtherRows(read)) return;
+    const outcome = prepareRow(read.values, rowNumber, context);
     if (outcome.outcome === 'skipped_without_email') return;
     if (outcome.outcome === 'prepared') addToGroups(groups, outcome.row);
     const check = outcome.outcome === 'prepared' ? outcome.row.address : outcome.check;
@@ -308,9 +310,10 @@ export async function importContactFile(
     input.onProgress?.(summary.rows);
   };
 
-  const secondHash = await readRows(input.filePath, async (values, rowNumber) => {
+  const secondHash = await readRows(input.filePath, async (read, rowNumber) => {
     summary.rows += 1;
-    const outcome = prepareRow(values, rowNumber, context);
+    if (holdsOtherRows(read)) return reject(rowNumber, 'row_holds_other_rows');
+    const outcome = prepareRow(read.values, rowNumber, context);
     if (outcome.outcome === 'skipped_without_email') {
       summary.skippedWithoutEmail += 1;
       return;
@@ -473,6 +476,11 @@ async function storeBatch(
     const stored = holders.find((entry) => entry.personId === personId)?.personName ?? null;
     if (row.name !== null && stored !== null && !isSameName(row.name, stored)) {
       reject('published_name_differs_from_stored');
+      continue;
+    }
+    // A name worked out from the address still says whom the title is about.
+    if (row.workedOutName !== null && stored !== null && !isSameName(row.workedOutName, stored)) {
+      reject('worked_out_name_differs_from_stored');
       continue;
     }
     kept.push({
@@ -653,10 +661,15 @@ async function storeBatch(
   }
 
   const checkOf = new Map(checks.map((check) => [check.normalized, check]));
-  for (const holder of await contacts.addressHolders([...checkOf.keys()])) {
-    const check = checkOf.get(holder.addressNormalized);
-    if (check !== undefined && !results.has(holder.emailAddressId))
-      results.set(holder.emailAddressId, validationOf(holder.emailAddressId, check, run));
+  for (const held of await contacts.addressStandings([...checkOf.keys()])) {
+    const check = checkOf.get(held.addressNormalized);
+    if (check === undefined) continue;
+    for (const emailAddressId of held.emailAddressIds) {
+      if (results.has(emailAddressId)) continue;
+      const result = validationOf(emailAddressId, check, run);
+      if (lowers(result.status, held.status))
+        results.set(emailAddressId, { ...result, fromRowSetAside: true });
+    }
   }
 
   if (run.provenance === null) {
@@ -784,25 +797,60 @@ function validationOf(
 }
 
 /**
- * Whether a published name can be the stored one.
+ * Whether the result of a row that was set aside may count.
  *
- * Case, spacing and accents do not count, and neither does a middle name or
- * suffix only one side has. Anything else may be somebody new at the address.
+ * It may take an address further from a list and never closer to one. A result
+ * that changes nothing is left out too, because its date would outrank an older
+ * bad one that arrives later.
  */
-function isSameName(published: PublishedName, stored: StoredName): boolean {
-  const key = (value: string | null): string =>
-    value === null ? '' : normalizeKey(value) || collapseWhitespace(value).toLowerCase();
-  const compatible = (a: string, b: string): boolean => a === '' || b === '' || a === b;
-  if (key(published.full) === key(stored.full)) return true;
-  const [first, last] = [key(published.first), key(published.last)];
+function lowers(status: EmailValidationStatus, standing: EmailValidationStatus | null): boolean {
   return (
-    first !== '' &&
-    last !== '' &&
-    first === key(stored.first) &&
-    last === key(stored.last) &&
-    compatible(key(published.middle).slice(0, 1), key(stored.middle).slice(0, 1)) &&
-    compatible(key(published.suffix), key(stored.suffix))
+    !isSendableValidationStatus(status) ||
+    (standing !== null && sendabilityRank(status) > sendabilityRank(standing))
   );
+}
+
+/**
+ * Whether a name in a file can be the stored one.
+ *
+ * Case, spacing, punctuation and accents do not count, and neither does a
+ * middle name or suffix only one side has, even written as an initial after the
+ * first name. Anything else may be somebody new at the address.
+ */
+function isSameName(given: PublishedName, stored: StoredName): boolean {
+  if (nameKey(given.full) === nameKey(stored.full)) return true;
+  const compatible = (a: string, b: string): boolean => a === '' || b === '' || a === b;
+  const [a, b] = [nameParts(given), nameParts(stored)];
+  return (
+    a.first !== '' &&
+    a.last !== '' &&
+    a.first === b.first &&
+    a.last === b.last &&
+    compatible(a.middle.slice(0, 1), b.middle.slice(0, 1)) &&
+    compatible(a.suffix, b.suffix)
+  );
+}
+
+/** Words joined by hyphens, with punctuation dropped rather than read as a space. */
+function nameKey(value: string | null): string {
+  if (value === null) return '';
+  return (
+    normalizeKey(value.replace(/[^\p{L}\p{M}\p{N}\s]/gu, '')) ||
+    collapseWhitespace(value).toLowerCase()
+  );
+}
+
+function nameParts(name: StoredName): Record<'first' | 'middle' | 'last' | 'suffix', string> {
+  const joined = (value: string): string => value.replace(/-/g, '');
+  const first = nameKey(name.first);
+  const middle = nameKey(name.middle);
+  const initial = middle === '' ? /^(.+)-([a-z])$/.exec(first) : null;
+  return {
+    first: joined(initial?.[1] ?? first),
+    middle: initial?.[2] ?? middle,
+    last: joined(nameKey(name.last)),
+    suffix: nameKey(name.suffix),
+  };
 }
 
 /** `1 to 3, 7`, so an error over a whole batch stays readable. */
@@ -874,7 +922,7 @@ class TitleCache {
 /** Calls back per data row, numbered from 1, and returns the SHA-256 of the bytes read. */
 async function readRows(
   filePath: string,
-  onRow: (values: Record<string, string>, rowNumber: number) => void | Promise<void>,
+  onRow: (row: DelimitedRow, rowNumber: number) => void | Promise<void>,
 ): Promise<string> {
   const hash = createHash('sha256');
   async function* hashed(): AsyncGenerator<Uint8Array> {
@@ -884,16 +932,22 @@ async function readRows(
     }
   }
   let rowNumber = 0;
-  for await (const values of parseDelimitedObjects(hashed())) {
+  for await (const row of readDelimited(hashed(), CONTACT_FILE_COLUMNS, 'the file')) {
     rowNumber += 1;
-    if (rowNumber === 1) {
-      const absent = CONTACT_FILE_COLUMNS.filter((column) => !(column in values));
-      if (absent.length > 0) throw new Error(`the file has no ${absent.join(', ')} column`);
-    }
-    const pending = onRow(values, rowNumber);
+    const pending = onRow(row, rowNumber);
     if (pending !== undefined) await pending;
   }
   return hash.digest('hex');
+}
+
+/**
+ * Whether a stray quotation mark made one row out of several.
+ *
+ * A value may run over two lines. One that swallowed rows also holds their
+ * address or page, or leaves the row with more values than there are columns.
+ */
+function holdsOtherRows(row: DelimitedRow): boolean {
+  return row.surplus || row.multiline.some((value) => /@|:\/\//.test(value));
 }
 
 function assertVerifiedOn(value: string, now: Date): void {

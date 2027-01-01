@@ -10,6 +10,7 @@ import {
 import type { EmailDomainVerdictBasis, Timestamp, Uuid } from '@public-workforce/shared-types';
 import { runAtomically, type SqlClient } from '../client.js';
 import { ComplianceRepository } from './compliance.js';
+import { NEWEST_STATUS } from './email-validation.js';
 import { IngestionRepository } from './ingestion.js';
 
 export interface EmailDomainVerdict {
@@ -44,7 +45,8 @@ export class EmailDomainVerdictRepository {
   ) {}
 
   /**
-   * Apply the rule to every domain, or to the ones named.
+   * Apply the rule to every domain, or to the ones named. An address counts once,
+   * by its newest result at any employer.
    *
    * The rule withdraws its own verdict when newer results no longer support it.
    * It never touches an operator's verdict, and it never re-records a domain
@@ -67,17 +69,21 @@ export class EmailDomainVerdictRepository {
         active_basis: EmailDomainVerdictBasis | null;
         last_revoked_basis: EmailDomainVerdictBasis | null;
       }>(
-        `with checked as (
-           select domain,
-                  count(distinct address_normalized)::int as checked,
-                  (count(distinct address_normalized) filter (
-                    where validation_status::text = any($1::text[])
-                  ))::int as inconclusive
-           from email_addresses
-           where status = 'active' and validation_status not in ('unvalidated', 'error')
-             and ($2::text[] is null or domain = any($2::text[]))
+        `with standing as (
+           select other.domain, ${NEWEST_STATUS} as status
+           from email_addresses other
+           left join email_validation_results result
+             on result.id = other.latest_validation_result_id
+           where $2::text[] is null or other.domain = any($2::text[])
+           group by other.domain, other.address_normalized
+           having bool_or(other.status = 'active')
+         ), checked as (
+           select domain, count(*)::int as checked,
+                  (count(*) filter (where status::text = any($1::text[])))::int as inconclusive
+           from standing
+           where status not in ('unvalidated', 'error')
            group by domain
-           having count(distinct address_normalized) >= $3
+           having count(*) >= $3
          )
          select checked.*, inconclusive::numeric / checked >= $4::numeric as blocks,
                 active.basis as active_basis, previous.revoked_basis as last_revoked_basis

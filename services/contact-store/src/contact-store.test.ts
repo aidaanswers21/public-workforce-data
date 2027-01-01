@@ -369,8 +369,7 @@ describe('loading a supplied contact file', () => {
     await load(csv('a.csv', [person('Ada', 'Reed')]));
     const later = await load(
       csv('b.csv', [
-        person('Adeline', 'Reedy', {
-          email: 'ada.reed@maple.example.org',
+        person('Ada', 'Reed', {
           name_source: 'derived-from-email(pattern)',
           title: 'Principal',
         }),
@@ -1588,6 +1587,290 @@ describe('what has to hold when files disagree, arrive late or go wrong', () => 
     expect(
       await database.count('supplied_files', `kind = 'contact_report' and completed_at is null`),
     ).toBe(1);
+  });
+
+  const q = '"';
+  it.each([
+    ['old Mac line endings', (a: string) => `address,timestamp,kind\r${a},2026-12-10,opted_out\r`],
+    [
+      'a carriage return alone inside a file of line feeds',
+      (a: string) =>
+        `address,timestamp,kind,note\nx@z.example.org,2026-12-10,contacted,called\r${a},2026-12-10,opted_out,\n`,
+    ],
+    [
+      'the address twice, as a name and in brackets',
+      (a: string) => `address,timestamp,kind\n'${a}' <${a}>,2026-12-10,opted_out\n`,
+    ],
+  ])('applies a stop in a report with %s', async (_name, content) => {
+    await load(csv('a.csv', [person('Ada', 'Reed')]));
+    const path = join(directory, 'stop.csv');
+    writeFileSync(path, content(at('ada.reed')));
+    const { code, out } = await run('report', path, '--reported-by', 'sender', '--by', 'op');
+    expect(code).toBe(0);
+    expect(out).toMatchObject({ rejected: 0, suppressionsAdded: 1 });
+    expect(await emails()).toEqual([]);
+  });
+
+  it.each([
+    [
+      'a note whose quotation mark closes rows later',
+      'line_break_in_a_value',
+      (a: string) =>
+        `address,timestamp,kind,note\nx@z.example.org,2026-12-10,contacted,${q}left message\n${a},2026-12-10,opted_out,\ny@z.example.org,2026-12-10,contacted,${q}ok${q}\n`,
+    ],
+    [
+      'an unquoted comma that shifts the values',
+      'more_values_than_columns',
+      (a: string) => `address,note,kind,timestamp\n${a},stop, contacted,opted_out,2026-12-10\n`,
+    ],
+    [
+      'a leading apostrophe',
+      'address_not_clear',
+      (a: string) => `address,timestamp,kind\n'${a},2026-12-10,opted_out\n`,
+    ],
+    [
+      'a leading equals sign',
+      'address_not_clear',
+      (a: string) => `address,timestamp,kind\n=${a},2026-12-10,opted_out\n`,
+    ],
+    [
+      'a return address that wraps the real one',
+      'address_not_clear',
+      (a: string) =>
+        `address,timestamp,kind\nbounce+${a.replace('@', '=')}@relay.example.org,2026-12-10,bounced\n`,
+    ],
+    [
+      'two addresses in one field',
+      'address_not_usable',
+      (a: string) =>
+        `address,timestamp,kind\nAda <${a}> via <list@relay.example.org>,2026-12-10,opted_out\n`,
+    ],
+  ])('fails a report with %s and never marks it complete', async (_name, reason, content) => {
+    await load(csv('a.csv', [person('Ada', 'Reed')]));
+    const path = join(directory, 'stop.csv');
+    writeFileSync(path, content(at('ada.reed')));
+    const { code, out } = await run('report', path, '--reported-by', 'sender', '--by', 'op');
+    expect(code).toBe(1);
+    expect(out).toMatchObject({
+      possibleStopsNotApplied: 1,
+      suppressionsAdded: 0,
+      rejectedByReason: { [`${reason}_on_a_stop_request`]: 1 },
+    });
+    expect(
+      await database.count('supplied_files', `kind = 'contact_report' and completed_at is null`),
+    ).toBe(1);
+  });
+
+  it('applies a stop it can read in a row that may hide another one, and still fails', async () => {
+    await load(csv('a.csv', [person('Ada', 'Reed')]));
+    const path = join(directory, 'stop.csv');
+    writeFileSync(
+      path,
+      `address,timestamp,kind,note\n${at('ada.reed')},2026-12-10,opted_out,${q}line one\nline two${q}\n`,
+    );
+    const { code, out } = await run('report', path, '--reported-by', 'sender', '--by', 'op');
+    expect(code).toBe(1);
+    expect(out).toMatchObject({ possibleStopsNotApplied: 1, suppressionsAdded: 1 });
+    expect(await emails()).toEqual([]);
+  });
+
+  it.each([
+    ['one row and no header', 'r.csv', 'a@z.example.org,2026-12-10,opted_out\n', /has no address/],
+    ['a header and no rows', 'r.csv', 'address,timestamp,kind\n', /has no rows/],
+    ['nothing in it', 'r.csv', '', /has no rows/],
+    ['nothing in it, as NDJSON', 'r.ndjson', '\n', /has no rows/],
+    [
+      'two kind columns',
+      'r.csv',
+      'address,timestamp,kind,kind\na@z.example.org,2026-12-10,opted_out,contacted\n',
+      /more than one kind/,
+    ],
+  ])('refuses a report with %s', async (_name, file, content, message) => {
+    const path = join(directory, file);
+    writeFileSync(path, content);
+    await expect(run('report', path, '--reported-by', 'sender', '--by', 'op')).rejects.toThrow(
+      message,
+    );
+    expect(await database.count('supplied_files', 'completed_at is not null')).toBe(0);
+  });
+
+  it('loads a contact file with old Mac line endings and refuses one it reads as empty', async () => {
+    const file = csv('a.csv', [person('Ada', 'Reed')]);
+    const text = readFileSync(file, 'utf8');
+    const [header = '', row = ''] = text.split('\r\n');
+    writeFileSync(file, text.replaceAll('\r\n', '\r'));
+    expect((await load(file)).people.created).toBe(1);
+    writeFileSync(file, row);
+    await expect(load(file, later)).rejects.toThrow(/has no state/);
+    writeFileSync(file, header);
+    await expect(load(file, later)).rejects.toThrow(/has no rows/);
+  });
+
+  it('sets aside a contact row whose stray quotation mark took in the rows after it', async () => {
+    const quoted = (row: Row): string =>
+      CONTACT_FILE_COLUMNS.map((column) => row[column] ?? '').join(',');
+    const path = join(directory, 'a.csv');
+    writeFileSync(
+      path,
+      [
+        CONTACT_FILE_COLUMNS.join(','),
+        quoted(person('Ada', 'Reed', { title: `${q}Math Teacher` })),
+        quoted(person('Ben', 'Stone')),
+        quoted(person('Cy', 'Vale', { title: `${q}Aide${q}` })),
+        quoted(person('Di', 'West', { title: `${q}Head of\nScience${q}` })),
+      ].join('\n'),
+    );
+    const loaded = await load(path);
+    expect(loaded.rejects).toEqual([{ row: 1, reason: 'row_holds_other_rows' }]);
+    expect(loaded.people.created).toBe(1);
+  });
+
+  it.each([
+    ['its source page is prohibited', { source_url: 'https://closed.example.org/x' }],
+    ['it is marked as personal mail', { free: 'true' }],
+    ['its kind of employer is not known', { vertical: 'Parks' }],
+    ['it has no source page', { source_url: '' }],
+    ['a flag cannot be read', { free: '??' }],
+    ['it names somebody else', { first_name: 'Zoe', last_name: 'Quill', name: 'Zoe Quill' }],
+  ])('never makes an address sendable from a row set aside because %s', async (_name, over) => {
+    await database.query(
+      `insert into source_policies (domain, collection_status, commercial_use_status, review_notes)
+       values ('closed.example.org', 'prohibited', 'unknown', 'asked us not to')`,
+    );
+    const load1 = (name: string, result: string, verifiedOn: string, extra: Row = {}) =>
+      load(csv(`${name}.csv`, [person('Ada', 'Reed', { result, ...extra })]), {
+        artifactId: name,
+        verifiedOn,
+      });
+    await load1('bad', 'invalid', '2026-02-01');
+    const good = await load1('good', 'ok', '2026-12-01', over);
+    expect(good).toMatchObject({ quarantined: 1, validationResultsAdded: 0 });
+    expect(await emails()).toEqual([]);
+
+    await load1('stored', 'ok', '2026-12-05');
+    expect(await emails()).toEqual([at('ada.reed')]);
+    await load1('worse', 'invalid', '2026-12-20', over);
+    expect(await emails()).toEqual([]);
+  });
+
+  it('a middling result from a row set aside gives way to a worse one that arrives late', async () => {
+    const one = (name: string, result: string, verifiedOn: string, over: Row = {}) =>
+      load(csv(`${name}.csv`, [person('Ada', 'Reed', { result, ...over })]), {
+        artifactId: name,
+        verifiedOn,
+      });
+    await one('a', 'ok', '2026-01-01');
+    await one('b', 'unknown', '2026-03-01', { source_url: '' });
+    await one('c', 'invalid', '2026-02-01');
+    const held = await database.query('select validation_status from email_addresses');
+    expect(held.rows).toEqual([{ validation_status: 'invalid' }]);
+  });
+
+  it('takes no title from a row whose worked out name is somebody else', async () => {
+    const email = at('jsmith');
+    const over = { email, title: 'Superintendent', name_source: 'derived-from-email(pattern)' };
+    await load(csv('a.csv', [person('John', 'Smith', { email })]));
+    const loaded = await load(csv('b.csv', [person('Jane', 'Smith', over)]), later);
+    expect(loaded.quarantinedByReason).toEqual({ worked_out_name_differs_from_stored: 1 });
+    expect((await exported()).map((row) => row.slice(0, 4))).toEqual([
+      [email, 'John', 'Smith', 'Math Teacher'],
+    ]);
+  });
+
+  it.each([
+    ["Sean O'Brien", 'Sean', "O'Brien", 'Sean OBrien', 'Sean', 'OBrien', true],
+    ['Ana de la Cruz', 'Ana', 'de la Cruz', 'Ana Dela Cruz', 'Ana', 'Dela Cruz', true],
+    ['Ada Reed', 'Ada', 'Reed', 'Ada M. Reed', 'Ada M.', 'Reed', true],
+    ['Ada M. Reed', 'Ada M.', 'Reed', 'Ada N. Reed', 'Ada N.', 'Reed', false],
+    ['Ada M. Reed', 'Ada M.', 'Reed', 'Adam Reed', 'Adam', 'Reed', false],
+    ['Bob Lee', 'Bob', 'Lee', 'Robert Lee', 'Robert', 'Lee', false],
+    ['Ada Reed', 'Ada', 'Reed', 'A. Reed', 'A.', 'Reed', false],
+  ])(
+    'compares %s (%s, %s) with %s (%s, %s): same %s',
+    async (name, first_name, last_name, nextName, nextFirst, nextLast, same) => {
+      const email = at('x');
+      await load(csv('a.csv', [person('A', 'B', { name, first_name, last_name, email })]));
+      const next = { name: nextName, first_name: nextFirst, last_name: nextLast, email };
+      const loaded = await load(csv('b.csv', [person('A', 'B', next)]), later);
+      expect(loaded.quarantined).toBe(same ? 0 : 1);
+    },
+  );
+
+  it('judges a mail domain by the newest result of each address, at whichever employer', async () => {
+    const at60 = (organization: string, result: string): Row[] =>
+      Array.from({ length: 60 }, (_value, index) =>
+        person(`P${index}`, 'Reed', {
+          organization,
+          result,
+          email: `p${index}@shared.example.org`,
+        }),
+      );
+    const bo = person('Bo', 'Lee', { organization: 'Beta', email: 'bo@shared.example.org' });
+    const first = await load(csv('a.csv', [...at60('Alpha', 'unknown'), bo]));
+    expect(first.verdicts?.recorded).toHaveLength(1);
+    const added = person('Cy', 'Fox', {
+      organization: 'Beta',
+      result: 'unknown',
+      email: 'cy@shared.example.org',
+    });
+    const second = await load(csv('b.csv', [...at60('Beta', 'ok'), added]), later);
+    expect(second.verdicts?.withdrawn).toEqual([
+      { domain: 'shared.example.org', checked: 62, inconclusive: 1 },
+    ]);
+    expect(await emails()).not.toContain('cy@shared.example.org');
+  });
+
+  it('leaves no partial file behind an export that is refused at once', async () => {
+    const refusing: SqlClient = { query: () => Promise.resolve({ rows: [] }) };
+    for (let index = 0; index < 100; index += 1)
+      await expect(
+        runContactsCommand(
+          [
+            'export',
+            '--state',
+            'TX',
+            '--purpose',
+            'nope',
+            '--output',
+            join(directory, `out${index}.csv`),
+            '--by',
+            'op',
+          ],
+          {
+            client: refusing,
+            settings,
+            seedReference: () => Promise.resolve({}),
+            print: () => undefined,
+          },
+        ),
+      ).rejects.toThrow(/not active and approved/);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(readdirSync(directory)).toEqual([]);
+  });
+
+  it('settles an employer on a domain another one owns only once its own record has the domain', async () => {
+    await organization({ name: 'Alpha', domains: ['shared.example.org'] });
+    const beta = await organization({ name: 'Beta', domains: ['beta.example.org'] });
+    const file = csv('a.csv', [
+      person('Bo', 'Lee', { organization: 'Beta', email: 'bo@shared.example.org' }),
+    ]);
+    for (const nameMatches of ['set_aside', 'accept', 'keep_apart'] as const)
+      expect((await load(file, { apply: false, nameMatches })).quarantinedByReason).toEqual({
+        organization_domain_and_name_disagree: 1,
+      });
+    await database.query(
+      `update organizations set email_domains = email_domains || 'shared.example.org'::text where id = $1`,
+      [beta],
+    );
+    expect((await load(file)).people.created).toBe(1);
+
+    const gamma = csv('b.csv', [
+      person('Cy', 'Fox', { organization: 'Gamma', email: 'cy@shared.example.org' }),
+    ]);
+    expect((await load(gamma, later)).quarantinedByReason).toEqual({
+      organization_domain_matches_several: 1,
+    });
+    expect((await load(gamma, { ...later, nameMatches: 'keep_apart' })).people.created).toBe(1);
   });
 
   it('sets a row aside when the address now belongs to another name', async () => {

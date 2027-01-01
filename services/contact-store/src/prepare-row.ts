@@ -64,7 +64,7 @@ export interface PreparedAddress {
   raw: { quality: string | null; free: boolean | null; role: boolean | null };
 }
 
-/** What a file says about a mailbox, which counts even when its row does not. */
+/** What a file says about a mailbox. Of a row set aside only bad news counts. */
 export type AddressCheck = Pick<PreparedAddress, 'normalized' | 'domain' | 'status' | 'raw'>;
 
 export interface PreparedRow {
@@ -80,6 +80,8 @@ export interface PreparedRow {
   /** Null when the file worked the name out instead of reading it on a page. */
   name: PublishedName | null;
   nameSource: string | null;
+  /** The name the file worked out. Only ever compared, never stored. */
+  workedOutName: PublishedName | null;
   title: string | null;
   address: PreparedAddress | null;
   phone: { value: string; valueNormalized: string; sourceValue: string } | null;
@@ -203,10 +205,11 @@ export function prepareRow(
     if (value(column).length > 0 && bounded[field] === undefined)
       dropped.push(`${column}_outside_data_boundary`);
 
-  const name =
-    !isOffice && PUBLISHED_NAME_SOURCES.has(nameSource.toLowerCase()) && namePublished.length > 0
+  const givenName =
+    !isOffice && namePublished.length > 0
       ? publishedName(namePublished, value('first_name'), value('last_name'))
       : null;
+  const name = PUBLISHED_NAME_SOURCES.has(nameSource.toLowerCase()) ? givenName : null;
 
   let address: PreparedAddress | null = null;
   if (emailPublished.length > 0) {
@@ -270,6 +273,7 @@ export function prepareRow(
           : { name: unitName, nameNormalized: unitNormalized, sourceValue: unitValue },
       name,
       nameSource: nameSource || null,
+      workedOutName: name === null ? givenName : null,
       title: bounded['title_published'] ?? null,
       address,
       phone:

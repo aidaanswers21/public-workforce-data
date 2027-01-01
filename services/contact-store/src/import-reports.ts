@@ -10,13 +10,25 @@ import {
   type SqlClient,
 } from '@public-workforce/database';
 import { CONTACT_REPORT_KINDS, type ContactReportKind } from '@public-workforce/shared-types';
-import { parseDelimitedObjects } from './delimited.js';
+import { readDelimited } from './delimited.js';
 
 const BATCH_SIZE = 2_000;
 /** Smaller, because every other audit write waits while a batch of stops commits. */
 const STOP_BATCH_SIZE = 500;
 const STOP_SUFFIX = '_on_a_stop_request';
 const COLUMNS = ['address', 'timestamp', 'kind'] as const;
+/**
+ * How people's addresses look. Mail allows more, but `'ada@`, `=ada@` and
+ * `bounce+ada=example.org@` are what a spreadsheet or a mail server makes of
+ * somebody else's address, and a stop has to reach the right person.
+ */
+const PLAIN_ADDRESS = /^[a-z0-9_][a-z0-9._+'&-]*@/;
+
+interface ReportRow {
+  values: Record<string, unknown> | null;
+  /** Why this row may hold another one, or none of its values be in its place. */
+  hides: string | null;
+}
 
 export interface ContactReportInput {
   filePath: string;
@@ -38,7 +50,7 @@ export interface ContactReportSummary {
   suppressionsAdded: number;
   rejected: number;
   rejectedByReason: Record<string, number>;
-  /** Rows that were, or may have been, a stop and that suppressed nobody. */
+  /** Rows that are, hold or may hide a stop that could not be applied for certain. */
   possibleStopsNotApplied: number;
   /** Stops applied although their time could not be read. Dated when loaded. */
   stopsWithUnreadableTime: number;
@@ -129,15 +141,24 @@ export async function importContactReports(
     }
   };
 
-  for await (const values of isNdjson ? readNdjson(input.filePath) : readCsv(input.filePath)) {
+  const reject = async (reason: string): Promise<void> => {
+    summary.rejected += 1;
+    summary.rejectedByReason[reason] = (summary.rejectedByReason[reason] ?? 0) + 1;
+    if (reason.endsWith(STOP_SUFFIX)) summary.possibleStopsNotApplied += 1;
+    await input.onReject?.({ row: summary.rows, reason });
+  };
+
+  for await (const { values, hides } of isNdjson
+    ? readNdjson(input.filePath)
+    : readCsv(input.filePath)) {
     summary.rows += 1;
     const outcome = readReport(values, now, file.recordedAt);
-    if ('reason' in outcome) {
-      summary.rejected += 1;
-      summary.rejectedByReason[outcome.reason] =
-        (summary.rejectedByReason[outcome.reason] ?? 0) + 1;
-      if (outcome.reason.endsWith(STOP_SUFFIX)) summary.possibleStopsNotApplied += 1;
-      await input.onReject?.({ row: summary.rows, reason: outcome.reason });
+    if (hides !== null) {
+      // The row is not trusted, but a stop it does state is applied all the same.
+      await reject(`${hides}${STOP_SUFFIX}`);
+      if ('reason' in outcome || outcome.kind === 'contacted') continue;
+    } else if ('reason' in outcome) {
+      await reject(outcome.reason);
       continue;
     }
     if (outcome.timeUnreadable === true) summary.stopsWithUnreadableTime += 1;
@@ -146,6 +167,7 @@ export async function importContactReports(
     if (waiting[outcome.kind].length >= size) await flush(outcome.kind);
   }
   for (const kind of CONTACT_REPORT_KINDS) await flush(kind);
+  if (summary.rows === 0) throw new Error('the report has no rows');
 
   // A file is only finished when every stop in it was honoured.
   if (summary.failedComplaints === 0 && summary.possibleStopsNotApplied === 0)
@@ -179,8 +201,10 @@ function readReport(
   if (kind === undefined) return { reason: `kind_not_known${STOP_SUFFIX}` };
   const isStop = kind !== 'contacted';
   const addressNormalized = readAddress(text('address'));
-  if (!isSyntacticallyValidEmail(addressNormalized))
+  if (addressNormalized === null || !isSyntacticallyValidEmail(addressNormalized))
     return { reason: `address_not_usable${isStop ? STOP_SUFFIX : ''}` };
+  if (isStop && !PLAIN_ADDRESS.test(addressNormalized))
+    return { reason: `address_not_clear${STOP_SUFFIX}` };
   const occurredAt = readTimestamp(text('timestamp'));
   if (occurredAt === null)
     // Dated by the file's first load, so loading it again is the same event.
@@ -194,9 +218,19 @@ function readReport(
   return { addressNormalized, kind, occurredAt: occurredAt.toISOString() };
 }
 
-/** `Name <address>` is how mail programs write an address. */
-function readAddress(value: string): string {
-  return (/<([^<>]*)>$/.exec(value)?.[1] ?? value).trim().toLowerCase();
+/**
+ * The one address in a field, or null when it holds two different ones.
+ *
+ * `Name <address>` is how mail programs write an address.
+ */
+function readAddress(value: string): string | null {
+  const text = value.toLowerCase();
+  const mentioned = text
+    .split(/[\s<>(),;"]+/)
+    .filter((word) => word.includes('@'))
+    .map((word) => word.replace(/^'+|'+$/g, ''));
+  if (new Set(mentioned).size > 1) return null;
+  return (/^[^<>]*<([^<>]*)>$/.exec(text)?.[1] ?? text).trim();
 }
 
 /** A date alone means midnight UTC. A time has to say which zone it is in. */
@@ -214,27 +248,32 @@ function readTimestamp(value: string): Date | null {
   return day.toISOString().slice(0, 10) === value.slice(0, 10) ? date : null;
 }
 
-async function* readCsv(filePath: string): AsyncGenerator<Record<string, unknown>> {
-  let first = true;
-  for await (const values of parseDelimitedObjects(createReadStream(filePath))) {
-    if (first) {
-      const absent = COLUMNS.filter((column) => !(column in values));
-      if (absent.length > 0) throw new Error(`the report has no ${absent.join(', ')} column`);
-      first = false;
-    }
-    yield values;
-  }
+async function* readCsv(filePath: string): AsyncGenerator<ReportRow> {
+  for await (const row of readDelimited(createReadStream(filePath), COLUMNS, 'the report'))
+    yield {
+      values: row.values,
+      hides:
+        row.multiline.length > 0
+          ? 'line_break_in_a_value'
+          : row.surplus
+            ? 'more_values_than_columns'
+            : null,
+    };
 }
 
-async function* readNdjson(filePath: string): AsyncGenerator<Record<string, unknown> | null> {
+async function* readNdjson(filePath: string): AsyncGenerator<ReportRow> {
   const lines = createInterface({ input: createReadStream(filePath), crlfDelay: Infinity });
   for await (const line of lines) {
     if (line.trim().length === 0) continue;
     try {
       const value: unknown = JSON.parse(line);
-      yield typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : null;
+      yield {
+        values:
+          typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : null,
+        hides: null,
+      };
     } catch {
-      yield null;
+      yield { values: null, hides: null };
     }
   }
 }

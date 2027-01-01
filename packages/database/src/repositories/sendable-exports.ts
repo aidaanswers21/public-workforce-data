@@ -21,7 +21,7 @@ import type {
 } from '@public-workforce/shared-types';
 import type { SqlClient } from '../client.js';
 import { ComplianceRepository } from './compliance.js';
-import { sendabilityRankSql } from './email-validation.js';
+import { NEWEST_STATUS } from './email-validation.js';
 import { ExportPurposeRepository } from './export-purposes.js';
 import {
   SUPPRESSED_SUBTREES_CTE,
@@ -64,18 +64,6 @@ export interface SendableExportFile {
   /** Called after the last check has passed, and only then. */
   publish: () => Promise<void>;
 }
-
-/**
- * The newest check of one address over every row that holds it.
- *
- * Results are stored per employer, but there is one mailbox. Reads from `other`
- * and its `result`. A row nobody has checked says nothing.
- */
-const NEWEST_STATUS = `(array_agg(
-    other.validation_status
-    order by result.validated_at desc nulls last,
-             ${sendabilityRankSql('other.validation_status')} desc
-  ) filter (where result.id is not null or other.validation_status <> 'unvalidated'))[1]`;
 
 /** Where the last page ended. Contact times stay text so no precision is lost. */
 type Cursor =

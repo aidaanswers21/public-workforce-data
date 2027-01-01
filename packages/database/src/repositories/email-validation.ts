@@ -12,6 +12,8 @@ export interface AddressValidationInput {
   subStatus?: string | null;
   raw: Readonly<Record<string, unknown>>;
   validatedAt: Timestamp;
+  /** From a row that was not stored. Never outranks a worse result, whatever its date. */
+  fromRowSetAside?: boolean;
 }
 
 /** `sendabilityRank` in SQL. The list is a constant of this platform, never input. */
@@ -19,6 +21,18 @@ export function sendabilityRankSql(status: string): string {
   const order = SENDABLE_VALIDATION_STATUSES.map((value) => `'${value}'`).join(', ');
   return `coalesce(array_position(array[${order}], ${status}::text), ${SENDABLE_VALIDATION_STATUSES.length + 1})`;
 }
+
+/**
+ * The newest check of one address over every row that holds it.
+ *
+ * Results are stored per employer, but there is one mailbox. Reads from `other`
+ * and its `result`. A row nobody has checked says nothing.
+ */
+export const NEWEST_STATUS = `(array_agg(
+    other.validation_status
+    order by result.validated_at desc nulls last,
+             ${sendabilityRankSql('other.validation_status')} desc
+  ) filter (where result.id is not null or other.validation_status <> 'unvalidated'))[1]`;
 
 /**
  * Verification results for addresses a source published.
@@ -63,7 +77,10 @@ export class EmailValidationRepository {
            and not exists (
              select 1 from email_validation_results newer
              where newer.id = address.latest_validation_result_id
-               and (newer.validated_at > inserted.validated_at
+               and ((newer.validated_at > inserted.validated_at
+                     and (newer.raw->'rowSetAside' is null
+                          or ${sendabilityRankSql('newer.status')}
+                             >= ${sendabilityRankSql('inserted.status')}))
                     or (newer.validated_at = inserted.validated_at
                         and ${sendabilityRankSql('newer.status')}
                             > ${sendabilityRankSql('inserted.status')}))
@@ -78,7 +95,8 @@ export class EmailValidationRepository {
             provider_request_id: result.providerRequestId,
             status: result.status,
             sub_status: result.subStatus ?? null,
-            raw: result.raw,
+            raw:
+              result.fromRowSetAside === true ? { ...result.raw, rowSetAside: true } : result.raw,
             validated_at: result.validatedAt,
           })),
         ),

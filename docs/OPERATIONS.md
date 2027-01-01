@@ -404,22 +404,24 @@ row number, counted from the first row after the header and skipping blank lines
 and a reason. It holds
 no personal data. The main reasons:
 
-| Reason                                           | What to do                                                                                                     |
-| ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------- |
-| `personal_mail_domain`                           | Nothing. A personal mailbox is out of scope                                                                    |
-| `name_not_published_and_schema_requires_one`     | Wait for the schema change in `BACKLOG.md`, then load the file again                                           |
-| `unknown_vertical_label`                         | Add the label to the sector pack's supplier labels                                                             |
-| `organization_domain_matches_several`            | Settle the duplicate organizations, then load the file again                                                   |
-| `organization_name_matches_several`              | The same                                                                                                       |
-| `organization_domain_and_name_disagree`          | Check which organization is meant and correct its mail domains                                                 |
-| `address_domain_belongs_to_another_organization` | The same                                                                                                       |
-| `address_held_by_several_people`                 | Settle the duplicate people                                                                                    |
-| `organization_matched_under_another_name`        | Answer with one of the two flags above, then load the file again                                               |
-| `published_name_differs_from_stored`             | The address may belong to somebody new. Nothing about the stored person changed. Check who holds it            |
-| `value_cannot_be_stored`, `value_too_long`       | Correct the value. A NUL character, a page address over 2,000 bytes or anything else over 1,000                |
-| `state_not_recognized`                           | Correct the `state` column. It takes a two letter code or the full name of a state or the District of Columbia |
-| `source_page_missing_or_not_a_web_address`       | Ask the supplier for the page. See the accepted forms below                                                    |
-| `source_page_prohibited_by_policy`               | Nothing. The policy stands                                                                                     |
+| Reason                                           | What to do                                                                                                                                                                                                                                          |
+| ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `personal_mail_domain`                           | Nothing. A personal mailbox is out of scope                                                                                                                                                                                                         |
+| `name_not_published_and_schema_requires_one`     | Wait for the schema change in `BACKLOG.md`, then load the file again                                                                                                                                                                                |
+| `unknown_vertical_label`                         | Add the label to the sector pack's supplier labels                                                                                                                                                                                                  |
+| `organization_domain_matches_several`            | Several stored employers use this mail domain under other names. If this one is none of them, use `--keep-name-matches-apart`, which answers for the whole file. If two stored ones are duplicates, settle those first                              |
+| `organization_name_matches_several`              | The same                                                                                                                                                                                                                                            |
+| `organization_domain_and_name_disagree`          | The employer is stored, and its people now use a mail domain that belongs to another stored one. Neither flag settles it. If they really share it, add the domain to `email_domains` of the named employer and load again. No command does that yet |
+| `address_domain_belongs_to_another_organization` | The same                                                                                                                                                                                                                                            |
+| `address_held_by_several_people`                 | Settle the duplicate people                                                                                                                                                                                                                         |
+| `organization_matched_under_another_name`        | Answer with one of the two flags above, then load the file again                                                                                                                                                                                    |
+| `published_name_differs_from_stored`             | The address may belong to somebody new. Nothing about the stored person changed. Check who holds it                                                                                                                                                 |
+| `worked_out_name_differs_from_stored`            | The same. The file worked the name out from the address                                                                                                                                                                                             |
+| `row_holds_other_rows`                           | Correct the quotation mark or comma and load the file under a new id                                                                                                                                                                                |
+| `value_cannot_be_stored`, `value_too_long`       | Correct the value. A NUL character, a page address over 2,000 bytes or anything else over 1,000                                                                                                                                                     |
+| `state_not_recognized`                           | Correct the `state` column. It takes a two letter code or the full name of a state or the District of Columbia                                                                                                                                      |
+| `source_page_missing_or_not_a_web_address`       | Ask the supplier for the page. See the accepted forms below                                                                                                                                                                                         |
+| `source_page_prohibited_by_policy`               | Nothing. The policy stands                                                                                                                                                                                                                          |
 
 `source_url` is a web address, or a web address after one of two notes on how the
 supplier got the page: `live:` or
@@ -427,10 +429,24 @@ supplier got the page: `live:` or
 note is used as the source page and checked like any other. The whole value is
 kept in `value_raw` of the `source_page_url` observation.
 
-A row that is set aside still counts as a check of its address: if the address is
-readable and already stored, its verification result is added to the history.
-When one file lists an address more than once with different results, the least
-sendable one is used.
+The verification result of a row that is set aside can only take an address
+further from a list. It is added to the history when it is not sendable, or is
+less sendable than what is stored, and left out otherwise. When one file lists an
+address more than once with different results, the least sendable one is used.
+
+A stored person keeps their name, title and unit when a row at their address
+names somebody else, whether the file read that name on a page or worked it out.
+Case, spacing, punctuation, accents, and a middle name, initial or suffix that
+only one side has do not count as a difference. A short form does: Bob and
+Robert, or A. and Ada, are set aside. **The stored person stays exportable**
+under the stored name until somebody decides, although the mailbox may have
+passed on. `contacts suppress --email` keeps the address out. No command here
+lifts that again.
+
+Line endings can be Windows, Unix or old Mac. A file is refused when a column is
+missing or named twice, or when it has no rows. One stray quotation mark can turn
+several rows into one. Such a row is set aside as `row_holds_other_rows`, and the
+rows inside it are neither loaded nor counted.
 
 If a batch cannot be written the command stops and names the rows in it. Nothing
 from those rows is stored and everything before them is.
@@ -464,18 +480,33 @@ is `contacted`, `bounced`, `opted_out` or `complained`. A time needs its zone. A
 date alone means midnight UTC. This writes at once: there is no dry run, because
 an opt-out should not wait for a second command. Loading it again is safe.
 
-An exit code of zero means every stop in the file was honoured. Anything else
-means look at the result:
+Only those three columns are read. An exit code of zero means every row whose
+`kind` is a stop suppressed the address in that row, and no row was found that
+could hide another one. A stop stated anywhere else, such as in a note, is not
+seen, and a stop already on record is not applied twice, so one an operator revoked
+stays revoked. Anything other than zero means look at the result:
 
-- `possibleStopsNotApplied` counts rows that are or may be a stop and suppressed
-  nobody: the address could not be read, or the kind is not one of the four. The
-  quarantine file lists them with a reason ending in `_on_a_stop_request`.
-  Suppress those addresses by hand, or correct the file and load it as a new one.
-  The original file keeps failing and is never marked complete.
+- `possibleStopsNotApplied` counts rows that are, or may hide, a stop that could
+  not be applied for certain. The quarantine file lists them with a reason ending
+  in `_on_a_stop_request`:
+  - `address_not_usable`: no address, or two different ones in the field.
+  - `address_not_clear`: it may be a damaged form of another address, such as
+    `'ada@`, `=ada@` or `bounce+ada=example.org@`. Nobody was suppressed.
+  - `kind_not_known`, `line_not_readable`.
+  - `line_break_in_a_value`: a stray quotation mark may have hidden the rows that
+    follow. An honest line break in a note looks the same, so take those out.
+  - `more_values_than_columns`: an unquoted comma may have shifted the values.
+
+  For the last two, a stop the row does state is applied as well, and a contact
+  it states is not recorded. Suppress the addresses by hand, or correct the file
+  and load it as a new one. The original file keeps failing and is never marked
+  complete.
+
+- The command refuses a file with no rows, or without exactly one of each column.
 - `failedComplaints` above zero: load the same file again.
 
 `Name <address>` is read as the address. A bounce, opt-out or complaint with a
-readable address is applied even when its time cannot be read. It is then dated
+clear address is applied even when its time cannot be read. It is then dated
 when the file was first loaded, the suppression entry or complaint says so, and
 `stopsWithUnreadableTime` counts it. `complaintsToReview` are in the complaint
 review queue.

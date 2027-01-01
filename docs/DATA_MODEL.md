@@ -374,8 +374,9 @@ before. A supplied row first looks for the person who already holds the address
 at that organization, whoever recorded them.
 
 If the published name differs from the stored one the row is set aside, because
-an address can pass to somebody new. Case, spacing, accents and a middle name or
-suffix that only one side has do not count as a difference.
+an address can pass to somebody new. A name worked out from the address is
+compared too and never stored. Case, spacing, punctuation, accents and a middle
+name, initial or suffix that only one side has do not count as a difference.
 
 `employment_assignments.source_document_id` is the source of the title. When one
 file gives the title and another the unit, the unit's source is an observation on
@@ -384,9 +385,10 @@ the assignment: `entity_type` `employment_assignment`, field
 assignment's own source. An ended assignment that a newer file describes again is
 put back in force rather than copied.
 
-Every readable result in a file is kept for an address already stored, even when
-its row is set aside. `validation_status` is the newest result by date. Of two
-with one date the less sendable stands.
+`validation_status` is the newest result by date. Of two with one date the less
+sendable stands. The result of a row that was set aside is kept only when it is
+not sendable or is less sendable than the newest one at any employer. It carries
+`rowSetAside` in `raw`, and a worse result with an older date still replaces it.
 
 An office address is stored in `email_addresses` with the class `general_inbox`
 and no `person_id`. No person is invented to hold it.
@@ -400,7 +402,8 @@ The rule needs at least 50 checked addresses, 90 percent of them `accept_all` or
 `unknown`. Both numbers are constants in `packages/core/src/email/sendability.ts`
 and nowhere else. An operator can also record or revoke one with a reason. A
 verdict never changes `email_addresses.validation_status` and has no part in
-suppression. The rule withdraws only verdicts it made, and never brings back a
+suppression. The rule counts each address once, by its newest result at any
+employer. It withdraws only verdicts it made, and never brings back a
 domain whose verdict an operator revoked. Rows are revoked once and never
 deleted.
 
