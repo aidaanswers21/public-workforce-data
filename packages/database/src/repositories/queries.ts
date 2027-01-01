@@ -51,13 +51,18 @@ const ORG_ANCESTRY_CTE = `
  *
  * Keeping this outside the person-correlated predicate avoids rescanning the
  * complete ancestry result for every assignment at national scale.
+ *
+ * `active_suppressions` holds every scope except email and domain, which
+ * `addressSuppressionFilter` checks against the table. They are most of the
+ * entries there are, and nothing that reads this list looks at them.
  */
-const SUPPRESSED_SUBTREES_CTE = `
+export const SUPPRESSED_SUBTREES_CTE = `
   active_suppressions as materialized (
     select * from suppression_entries
     where revoked_at is null
       and effective_at <= $1::timestamptz
       and (expires_at is null or expires_at > $1::timestamptz)
+      and scope not in ('email', 'domain')
   ),
   suppressed_subtree_organizations as (
     select organization_id
@@ -94,7 +99,7 @@ const SUPPRESSED_SUBTREES_CTE = `
  *
  * `$1` is the evaluation time and `$2` is the declared export purpose.
  */
-const SUPPRESSION_FILTER = `
+export const SUPPRESSION_FILTER = `
   emp.organization_id not in (
     select organization_id from suppressed_subtree_organizations
   )
@@ -108,9 +113,13 @@ const SUPPRESSION_FILTER = `
   and
   not exists (
     select 1 from active_suppressions s
+    where s.scope = 'person' and s.person_id = p.id
+  )
+  and
+  not exists (
+    select 1 from active_suppressions s
     where (
         s.scope = 'global'
-        or (s.scope = 'person' and s.person_id = p.id)
         or (s.scope = 'organization' and s.organization_id = emp.organization_id)
         or (s.scope = 'jurisdiction' and s.jurisdiction_id = org.jurisdiction_id)
         or (s.scope = 'government_level' and s.government_level_code = org.government_level_code)
@@ -120,26 +129,30 @@ const SUPPRESSION_FILTER = `
   )
 `;
 
-function addressSuppressionFilter(address: string, domain: string): string {
-  return `not exists (
-    select 1 from suppression_entries address_suppression
-    where address_suppression.revoked_at is null
+/**
+ * Two lookups rather than one with an `or`, so that thousands of suppressed
+ * addresses are matched by value instead of being read for every person.
+ */
+export function addressSuppressionFilter(address: string, domain: string): string {
+  const inForce = `address_suppression.revoked_at is null
       and address_suppression.effective_at <= $1::timestamptz
       and (
         address_suppression.expires_at is null
         or address_suppression.expires_at > $1::timestamptz
-      )
+      )`;
+  return `(not exists (
+    select 1 from suppression_entries address_suppression
+    where ${inForce}
+      and address_suppression.scope = 'email' and address_suppression.value = ${address}
+  ) and not exists (
+    select 1 from suppression_entries address_suppression
+    where ${inForce}
+      and address_suppression.scope = 'domain'
       and (
-        (address_suppression.scope = 'email' and address_suppression.value = ${address})
-        or (
-          address_suppression.scope = 'domain'
-          and (
-            ${domain} = address_suppression.value
-            or ${domain} like '%.' || address_suppression.value
-          )
-        )
+        ${domain} = address_suppression.value
+        or ${domain} like '%.' || address_suppression.value
       )
-  )`;
+  ))`;
 }
 
 export class QueryRepository {
