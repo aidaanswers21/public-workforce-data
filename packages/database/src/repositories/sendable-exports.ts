@@ -267,12 +267,8 @@ export class SendableExportRepository {
   ): Promise<{ emailAddressIds: Uuid[]; next: Cursor | null }> {
     if (cursor.phase === 'never_contacted') {
       const result = await this.client.query<{ id: Uuid }>(
-        `select id from email_addresses
-         where id > $1::uuid and status = 'active'
-           and classification in ('published', 'decoded_published')
-           and validation_status::text = any($2::text[])
-         order by id limit $3`,
-        [cursor.emailAddressId, [...input.statuses], this.pageSize],
+        'select id from email_addresses where id > $1::uuid order by id limit $2',
+        [cursor.emailAddressId, this.pageSize],
       );
       const last = result.rows.at(-1)?.id;
       return {
@@ -355,9 +351,12 @@ export class SendableExportRepository {
          from unnest($3::uuid[]) with ordinality as wanted(id, place)
          join email_addresses ea on ea.id = wanted.id
          join people p on p.id = ea.person_id and p.status = 'active'
-         join employment_assignments emp
-           on emp.id = ea.employment_assignment_id and emp.person_id = p.id
-          and emp.assignment_status = 'active'
+         -- limit 1 keeps this a lookup per candidate. Without it a planner can
+         -- prefer reading every assignment there is, once per page.
+         join lateral (
+           select * from employment_assignments held
+           where held.id = ea.employment_assignment_id limit 1
+         ) emp on emp.person_id = p.id and emp.assignment_status = 'active'
          join organizations org on org.id = emp.organization_id and org.status = 'active'
          left join address_contact_rollups rollup
            on rollup.address_normalized = ea.address_normalized
@@ -394,21 +393,6 @@ export class SendableExportRepository {
              select 1 from active_suppressions held
              where held.scope = 'source' and held.source_document_id = ea.source_document_id
            )
-       ),
-       -- One mailbox, one owner: somebody else recorded at this address who
-       -- asked to be left alone, or an office using it, rules it out below.
-       holders as materialized (
-         select candidate.email_address_id,
-                array_agg(distinct other.person_id) filter (where other.person_id is not null)
-                  as person_ids,
-                bool_or(other.classification = 'general_inbox') as is_office,
-                bool_or(other.person_id in (
-                  select person_id from active_suppressions
-                  where scope = 'person' and person_id is not null
-                )) as is_suppressed
-         from candidate
-         join email_addresses other on other.address_normalized = candidate.address_normalized
-         group by candidate.email_address_id
        )
        select candidate.*, unit.name as unit_name, holders.person_ids as holder_ids,
               coalesce(
@@ -419,7 +403,19 @@ export class SendableExportRepository {
                 case when document.url like 'http%' then document.url end
               ) as source_page_url
        from candidate
-       join holders on holders.email_address_id = candidate.email_address_id
+       -- One mailbox, one owner: somebody else recorded at this address who
+       -- asked to be left alone, or an office using it, rules it out.
+       cross join lateral (
+         select array_agg(distinct other.person_id) filter (where other.person_id is not null)
+                  as person_ids,
+                bool_or(other.classification = 'general_inbox') as is_office,
+                bool_or(other.person_id in (
+                  select person_id from active_suppressions
+                  where scope = 'person' and person_id is not null
+                )) as is_suppressed
+         from email_addresses other
+         where other.address_normalized = candidate.address_normalized
+       ) holders
        left join organizational_units unit on unit.id = candidate.organizational_unit_id
        join source_documents document on document.id = candidate.email_source_document_id
        where not holders.is_office and holders.is_suppressed is not true

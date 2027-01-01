@@ -111,9 +111,9 @@ export const SUPPRESSION_FILTER = `
     )
   )
   and
-  not exists (
-    select 1 from active_suppressions s
-    where s.scope = 'person' and s.person_id = p.id
+  p.id not in (
+    select person_id from active_suppressions
+    where scope = 'person' and person_id is not null
   )
   and
   not exists (

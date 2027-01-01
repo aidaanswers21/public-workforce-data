@@ -211,11 +211,14 @@ try {
   }
   process.stdout.write(`  all rows: ${(total / people).toFixed(2)} per person\n`);
 
+  // A server does this by itself between loads. An embedded database does not.
+  await database.exec('vacuum analyze');
   await timed('same file again', ROWS, () => load(first, 'first', '2026-10-01', true));
   const later = await timed('later file, every title changed', ROWS, () =>
     load(second, 'second', '2026-12-01', true),
   );
   process.stdout.write(`${later.assignmentsChanged} assignments changed\n`);
+  await database.exec('vacuum analyze');
   const reported = await timed('contact report', ROWS * 0.315, () =>
     importContactReports(database, {
       filePath: report,
@@ -226,7 +229,7 @@ try {
   process.stdout.write(
     `${JSON.stringify(reported.recorded)}, ${reported.suppressionsAdded} suppressions\n`,
   );
-  await database.exec('analyze');
+  await database.exec('vacuum analyze');
 
   const exported = async (name: string, limit?: number): Promise<void> => {
     const started = performance.now();
@@ -237,7 +240,7 @@ try {
         requestedBy: 'benchmark',
         ...(limit === undefined ? {} : { limit }),
       },
-      async () => undefined,
+      () => Promise.resolve(),
     );
     const seconds = (performance.now() - started) / 1_000;
     process.stdout.write(

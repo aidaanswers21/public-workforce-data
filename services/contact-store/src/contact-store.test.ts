@@ -373,6 +373,7 @@ describe('loading a supplied contact file', () => {
         suffix: null,
       },
       identityKey: `${organizationId}|reed-ada`,
+      recordKey: 'record-1',
       titlePublished: 'Aide',
       titleNormalized: 'Aide',
       roleCategoryCode: 'other',
@@ -902,8 +903,9 @@ describe('the sendable export', () => {
     let text = '';
     const result = await new SendableExportRepository(database, undefined, pageSize).stream(
       { stateCode: 'TX', purpose: 'test_outreach', requestedBy: 'operator', ...over },
-      async (chunk) => {
+      (chunk) => {
         text += chunk;
+        return Promise.resolve();
       },
     );
     const [header = '', ...lines] = text.trimEnd().split('\r\n');
@@ -1001,7 +1003,7 @@ describe('the sendable export', () => {
         requestedBy: 'operator',
         minRestDays: 30,
       },
-      async () => undefined,
+      () => Promise.resolve(),
     );
     expect(rested.rowCount).toBe(6);
   });
@@ -1163,8 +1165,9 @@ describe('the sendable export', () => {
     let text = '';
     const result = await new SendableExportRepository(interrupted).stream(
       { stateCode: 'TX', purpose: 'test_outreach', requestedBy: 'operator' },
-      async (chunk) => {
+      (chunk) => {
         text += chunk;
+        return Promise.resolve();
       },
     );
     expect(result).toMatchObject({ rowCount: 1, suppressedCount: 1 });
@@ -1225,9 +1228,7 @@ describe('the sendable export', () => {
     await expect(
       new SendableExportRepository(database).stream(
         { stateCode: 'TX', purpose: 'test_outreach', requestedBy: 'operator' },
-        async () => {
-          throw new Error('disk full');
-        },
+        () => Promise.reject(new Error('disk full')),
       ),
     ).rejects.toThrow('disk full');
     expect(await database.count('exports', `status = 'failed'`)).toBe(1);
@@ -1240,7 +1241,7 @@ describe('the contacts command', () => {
     const code = await runContactsCommand(args, {
       client: database,
       settings,
-      seedReference: async () => ({}),
+      seedReference: () => Promise.resolve({}),
       print: (line) => lines.push(line),
       clock: fixedClock(NOW),
     });
